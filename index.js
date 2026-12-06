@@ -71,6 +71,28 @@ function modeOf(value) {
   return INJECTION_MODES.includes(value) ? value : DEFAULT_MODE
 }
 
+/**
+ * 内置预设的 id 词表。
+ *
+ * 为什么宿主自己要硬编码一份：`AgentPreset` 结构里**没有** `builtin` 字段
+ * （`dsh-agent-preset-registry/src/preset.ts:4-10`），官方前端是在打包产物里用
+ * `preset.name === void 0 && id ∈ {standard,ptc,minimal,cordis}` 反推的。
+ * 这里照抄同一判据，把这个事实显式传给浏览器，别让前端各自去猜规则。
+ */
+const BUILTIN_PRESET_IDS = ['standard', 'ptc', 'minimal', 'cordis']
+/**
+ * 与官方 `renderPrompt` 完全同源的插值词法（`dsh-system-prompt/src/index.ts:203,206`）。
+ * 变量名是小写开头的标识符；`{{name}}` 内不允许再出现花括号。
+ */
+const VARIABLE_NAME = /^[a-z][a-z0-9_]*$/
+const VARIABLE_GROUP = /^\{\{([^{}]*)\}\}/
+/**
+ * 由"模型选择"提供的变量名（`dsh-agent-loop/src/index.ts:336-337`）。
+ * 渲染报缺值时只有这两个值得改用默认模型重试；缺别的说明预设引用了没人注册的变量，
+ * 那属于装配失败，重试也不可能成功。
+ */
+const MODEL_VARIABLES = ['provider', 'model']
+
 /** 自定义文本必须是 string；其余（null/数字/对象）一律当空串。 */
 function customOf(value) {
   return typeof value === 'string' ? value : ''
@@ -98,6 +120,19 @@ function requireSessionId(value) {
   const id = value.trim()
   if (id.length === 0) throw new Error('overclock: `sessionId` must not be empty')
   if (id.length > MAX_SESSION_ID) throw new Error('overclock: `sessionId` is too long')
+  return id
+}
+
+/**
+ * 校验 Remote 入参里的预设 id。
+ *
+ * 校验必须留在服务里：Gateway 的 SRC 侧只 `assertJsonValue`，不校验形状。
+ * 空串提前挡掉的意义是给出"你传错了"而不是让 registry 抛 `not-found` 被误读成"这个预设不存在"。
+ */
+function requirePresetId(value) {
+  if (typeof value !== 'string') throw new Error('overclock: `presetId` must be a string')
+  const id = value.trim()
+  if (id.length === 0) throw new Error('overclock: `presetId` must not be empty')
   return id
 }
 
@@ -189,6 +224,148 @@ function boundText(value) {
  */
 function boundPrompt(dsh) {
   return { available: true, source: dsh.source, ...boundText(dsh.text) }
+}
+
+/**
+ * 缺值错误里提到的变量名（`prompt variable "{{model}}" has no value …`），否则 undefined。
+ *
+ * 为什么要认这个：`assemble()` 只收集变量 provider 的返回值、不插值，所以"没有模型"
+ * 要到**渲染**这一步才表现为缺值。区分它才能给出准确的降级原因（`needs-model`），
+ * 而不是把一切都算成 `assemble-failed`。
+ *
+ * @param error 渲染时抛出的错误。
+ */
+function missingVariableOf(error) {
+  const matched = /^prompt variable "\{\{([a-z][a-z0-9_]*)\}\}" has no value/.exec(error?.message ?? '')
+  return matched === null ? undefined : matched[1]
+}
+
+/**
+ * 一个 `modelSelection` 是否可用。
+ *
+ * `provider`/`model` 都必须是非空 string：`dsh-agent-loop` 注册的变量 provider 是
+ * `context.modelSelection?.model ?? context.agent?.options.model`，给半个对象只会让
+ * `{{provider}}` 缺值，不如一开始就当"没有模型"。
+ */
+function selectionOf(value) {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return null
+  if (typeof value.provider !== 'string' || value.provider.length === 0) return null
+  if (typeof value.model !== 'string' || value.model.length === 0) return null
+  // reasoningEffort 只有存在时带上：官方 `toSelection()` 也是这个规则。
+  return typeof value.reasoningEffort === 'string' && value.reasoningEffort.length > 0
+    ? { provider: value.provider, model: value.model, reasoningEffort: value.reasoningEffort }
+    : { provider: value.provider, model: value.model }
+}
+
+/**
+ * 从 `modelSelection` 投影的 wire view 里取"当前选择"。
+ *
+ * 投影 view 是 `{lastUsed, next}`（`dsh-agent/src/model-selection.ts:86-89`），
+ * `next` 已经是 `pending ?? lastUsed`。优先 `lastUsed`（真实跑过的那次），
+ * 没跑过就用 `next`（用户刚切的、还没发请求）。
+ *
+ * @param projection `snapshot().values.modelSelection`。
+ * @returns 可用的 selection，或 null。
+ */
+function modelSelectionOf(projection) {
+  if (projection === null || typeof projection !== 'object') return null
+  return selectionOf(projection.lastUsed) ?? selectionOf(projection.next) ?? null
+}
+
+/**
+ * 严格 `{{name}}` 插值，逐行为对齐官方 `interpolate()`
+ * （`dsh-system-prompt/src/index.ts:347-384`）。
+ *
+ * 为什么连报错文案都照抄：这条函数存在的唯一理由就是"插件不能静态 import 官方包"，
+ * 一旦语义漂移，预览出来的文本就和会话里真正注入的不一样。文案抄过来还能让
+ * 测试拿官方 `renderPrompt` 做 oracle 逐字符比对（含抛错原因）。
+ *
+ * @param section 一个已解析（未插值）的段落。
+ * @param variables `assembly.variables`。
+ * @returns 插值后的段落文本。
+ */
+function interpolateSection(section, variables) {
+  const text = typeof section.text === 'string' ? section.text : ''
+  const bag = variables === null || typeof variables !== 'object' ? {} : variables
+  let result = ''
+  let last = 0
+  for (let open = text.indexOf('{{'); open >= 0; open = text.indexOf('{{', last)) {
+    const group = VARIABLE_GROUP.exec(text.slice(open))
+    if (group === null) {
+      // 有更靠后的 `}}` 说明这是坏引用；否则孤立的 `{{` 只是普通文本。
+      if (text.indexOf('}}', open + 2) >= 0) {
+        throw new Error(
+          'malformed prompt variable reference at "' +
+            text.slice(open, open + 16) +
+            '…" in section "' +
+            section.name +
+            '" (references are complete simple {{name}} groups)',
+        )
+      }
+      result += text.slice(last, open + 2)
+      last = open + 2
+      continue
+    }
+    // `{{}}` 会得到空名字，走"格式非法"那条分支，与官方一致。
+    const name = group[0].slice(2, -2)
+    if (!VARIABLE_NAME.test(name)) {
+      throw new Error(
+        'malformed prompt variable reference "{{' +
+          name +
+          '}}" in section "' +
+          section.name +
+          '" (variable names match ' +
+          String(VARIABLE_NAME) +
+          ')',
+      )
+    }
+    // 不通过 Object.prototype 解析未注册的名字（`constructor` 之类）。
+    if (!Object.hasOwn(bag, name)) {
+      const known = Object.keys(bag)
+      throw new Error(
+        'unknown prompt variable "{{' +
+          name +
+          '}}" in section "' +
+          section.name +
+          '"; registered variables: ' +
+          (known.length > 0 ? known.join(', ') : '(none)'),
+      )
+    }
+    const value = bag[name]
+    if (value === undefined) {
+      throw new Error(
+        'prompt variable "{{' + name + '}}" has no value for this assembly (section "' + section.name + '")',
+      )
+    }
+    result += text.slice(last, open) + value
+    last = open + group[0].length
+  }
+  return result + text.slice(last)
+}
+
+/**
+ * 等价于官方 `renderPrompt(assembly)`（`dsh-system-prompt/src/index.ts:297-302`）。
+ *
+ * 为什么自己实现：插件本体只允许 `node:` 内置模块（见文件头），静态 import
+ * `@deepseek-ai/dsh-system-prompt` 会让 fiber 建不起来。三处细节必须照抄：
+ *   1. 只按 `text.length > 0` 过滤，**不 trim** —— 纯空白段落会被保留并在最终提示词里变成空行；
+ *   2. `interpolate === false` 的段落原文直出，不扫变量（本插件自己的注入段落就是这种）；
+ *   3. 段落之间用一个 `\n\n` 连接。
+ *
+ * @param assembly `systemPrompt.assemble()` 的返回值。
+ * @returns 渲染后的提示词；所有段落都为空时是空串。
+ */
+function renderSections(assembly) {
+  const sections = Array.isArray(assembly?.sections) ? assembly.sections : []
+  const variables = assembly?.variables
+  const rendered = []
+  for (const section of sections) {
+    if (section === null || typeof section !== 'object') continue
+    const text = section.interpolate === false ? section.text : interpolateSection(section, variables)
+    if (typeof text !== 'string' || text.length === 0) continue
+    rendered.push(text)
+  }
+  return rendered.join('\n\n')
 }
 
 /** 超频模式状态：按会话的开关、注入文本，以及浏览器侧的 `remote.overclock`。 */
@@ -432,6 +609,339 @@ class OverclockService {
   }
 
   /**
+   * 预设目录：列出所有 Agent 预设，并告诉前端"当前会话用的是哪一个"。
+   *
+   * **零参数**，理由同 `getPromptPreview`：`settings.section` 是 root scope，
+   * 设置页拿不到 sessionId，会话由宿主自选。**每次调用都重新 `list()`**，
+   * 所以用户新建/删除预设后立刻能反映出来（不缓存）。
+   *
+   * 数据来源是 `ctx.get('agentPresets').list()`
+   * （`dsh-agent-preset-registry/src/index.ts:193-205`，遍历 definitions Map，
+   * 已删除的预设自然消失）。注意它**不是**纯内存读：pending 行会 `await loader.await()`。
+   *
+   * @returns 目录；服务缺失/list 抛错时 `available:false`，绝不抛。
+   */
+  async getPresetCatalog() {
+    const unavailable = {
+      available: false,
+      reason: 'no-preset-service',
+      presets: [],
+      defaultId: null,
+      sessionId: null,
+      sessionPresetId: null,
+    }
+    const presets = this.ctx.get('agentPresets')
+    if (presets === undefined || presets === null || typeof presets.list !== 'function') return unavailable
+    let rows
+    try {
+      rows = await presets.list()
+    } catch (error) {
+      // 诊断自己有 pending 行时会等 loader，失败不代表服务没装，但设置页同样开不了目录，
+      // 所以对外仍按"拿不到目录"处理，只把原因区分开便于排查。
+      this.warn('preset-list', error)
+      return { ...unavailable, reason: 'list-failed' }
+    }
+    const catalog = []
+    if (Array.isArray(rows)) {
+      for (const row of rows) {
+        if (row === null || typeof row !== 'object') continue
+        const id = row.id
+        if (typeof id !== 'string' || id.length === 0) continue
+        catalog.push({
+          id,
+          name: typeof row.name === 'string' ? row.name : null,
+          description: typeof row.description === 'string' ? row.description : null,
+          order: typeof row.order === 'number' ? row.order : 0,
+          // 非空 broken = 这个预设装不起来（`index.ts:151-162` 的诊断行）；前端要显示但禁用。
+          broken: typeof row.broken === 'string' ? row.broken : null,
+          // 宿主没有 builtin 字段，判据照抄官方前端（见 BUILTIN_PRESET_IDS 注释）。
+          builtin: row.name === undefined && BUILTIN_PRESET_IDS.includes(id),
+        })
+      }
+    }
+    catalog.sort((left, right) => left.order - right.order || (left.id < right.id ? -1 : left.id > right.id ? 1 : 0))
+    let defaultId = null
+    try {
+      const value = presets.defaultId
+      if (typeof value === 'string' && value.length > 0) defaultId = value
+    } catch (error) {
+      // defaultId 是 getter（`index.ts:82`），读它本身不该失败，但别让目录因此打不开。
+      this.warn('preset-default', error)
+    }
+    const current = await this.readCurrentPreset()
+    return {
+      available: true,
+      presets: catalog,
+      defaultId,
+      sessionId: current.sessionId,
+      sessionPresetId: current.sessionPresetId,
+    }
+  }
+
+  /**
+   * 当前会话用的是哪个预设 —— 目录用它给下拉框打「· 当前会话」，预览用它取 `modelSelection`。
+   *
+   * **必须读 projection，不能读 header**：侦察实测本机 831 个会话里有 210 个
+   * header 与 projection 分叉（会话中途被切过预设），读 header 会答错
+   * （`_tmp/oc-presets.md` §2.3）。`agentPreset` 的 wire view 是恒等
+   * （`dsh-agent-preset-registry/src/session.ts:43`）。
+   *
+   * @returns `{sessionId, sessionPresetId, modelSelection}`；任何一步失败都给 null，不抛。
+   */
+  async readCurrentPreset() {
+    const target = await this.recentSessionTarget()
+    if (target === undefined) return { sessionId: null, sessionPresetId: null, modelSelection: null }
+    const values = await this.projectionValues(target)
+    // 读不到投影就两个字段都 null：只有 sessionId 而不知道它用哪个预设，
+    // 前端既标不出「· 当前会话」，还会误以为"这个会话没有预设"。整对置空让前端退到 defaultId。
+    if (values === undefined) return { sessionId: null, sessionPresetId: null, modelSelection: null }
+    const presetId = typeof values.agentPreset === 'string' && values.agentPreset.length > 0 ? values.agentPreset : null
+    return { sessionId: target.sessionId, sessionPresetId: presetId, modelSelection: modelSelectionOf(values.modelSelection) }
+  }
+
+  /**
+   * 找一个"最近跑过模型的会话"，活会话优先、冷会话兜底。
+   *
+   * 活会话那一段直接复用 `pickLivePreview` 的判据（末尾往前、第一个有非空 system 消息的），
+   * 冷会话那一段复用 `readColdPreview` 的选法（`createdAt` 最新）。两处都不碰落盘。
+   *
+   * @returns `{sessionId, session}`；`session` 只在活会话时给（冷会话要靠 inspectSession 拿）。
+   */
+  async recentSessionTarget() {
+    const list = this.listLiveSessions()
+    for (let index = list.length - 1; index >= 0; index -= 1) {
+      const session = list[index]
+      if (typeof session?.id !== 'string' || session.id.length === 0) continue
+      let messages
+      try {
+        messages = session.deriveMessages()
+      } catch {
+        continue
+      }
+      if (systemTextOfMessages(messages) === undefined) continue
+      return { sessionId: session.id, session }
+    }
+    const query = this.ctx.get('sessionQuery')
+    if (query === undefined || query === null || typeof query.listSessions !== 'function') return undefined
+    let records
+    try {
+      records = await query.listSessions()
+    } catch {
+      return undefined
+    }
+    if (!Array.isArray(records)) return undefined
+    let newest
+    for (const record of records) {
+      const id = record?.header?.id
+      if (typeof id !== 'string' || id.length === 0) continue
+      if (newest === undefined || (record.header.createdAt ?? 0) > (newest.header.createdAt ?? 0)) newest = record
+    }
+    if (newest === undefined) return undefined
+    return { sessionId: newest.header.id, session: undefined }
+  }
+
+  /**
+   * 读一个会话的 projection 值（`agentPreset` + `modelSelection`，两个都带 wire）。
+   *
+   * 活会话直接快照；冷会话走 `sessionQuery.inspectSession`（`sessionQuery/src/index.ts:155`）——
+   * 它以 `projectionMode:'none'` 准备会话，**不 attach、不写盘、不 retain**。
+   *
+   * @returns `snapshot().values`；服务缺失或会话坏掉时 undefined。
+   */
+  async projectionValues(target) {
+    const projections = this.ctx.get('sessionProjections')
+    if (projections === undefined || projections === null || typeof projections.snapshot !== 'function') return undefined
+    const keys = ['agentPreset', 'modelSelection']
+    if (target.session !== undefined) {
+      try {
+        return projections.snapshot(target.session, keys)?.values
+      } catch {
+        return undefined
+      }
+    }
+    const query = this.ctx.get('sessionQuery')
+    if (query === undefined || query === null || typeof query.inspectSession !== 'function') return undefined
+    try {
+      return await query.inspectSession(target.sessionId, (session) => projections.snapshot(session, keys)?.values)
+    } catch {
+      return undefined
+    }
+  }
+
+  /**
+   * 按预设渲染 DSH 系统提示词 —— **全程零副作用**，也不创建 Agent。
+   *
+   * 三步：`readDocument`（确认预设存在）→ `acquireScope`（把预设的 plugins 装进子 scope）
+   * → `systemPrompt.assemble({scope, modelSelection})`（把预设段落合并进来）→ 自己插值。
+   *
+   * ## 为什么绝不传 `agent`
+   * `dsh-working-directory/src/index.ts:116-117` 的监听器首行是
+   * `if (context.agent === undefined) return next()`，一旦传了 agent 就会 `ensure(agent)`
+   * → `session.append('working-directory/change')` 写进**真实**会话日志（我实测复现过）。
+   * 这个拦截目前是"当前版本的巧合"而不是契约（waterfall 可被任意插件监听），
+   * 所以插件侧的唯一安全做法是永不提供 agent；`{{model}}` 用 `modelSelection` 满足
+   * （`dsh-agent-loop/src/index.ts:336-337` 那里 modelSelection 优先，agent 只是 fallback）。
+   *
+   * @param presetId 预设 id（线上字段名，不能改名）。
+   * @returns 成功带 `dsh.{text,truncated,total}`；五种降级都返回 `available:false` + reason。
+   */
+  async getPresetPreview(presetId) {
+    const id = requirePresetId(presetId)
+    const presets = this.ctx.get('agentPresets')
+    if (
+      presets === undefined ||
+      presets === null ||
+      typeof presets.readDocument !== 'function' ||
+      typeof presets.acquireScope !== 'function'
+    ) {
+      return { available: false, reason: 'no-preset-service' }
+    }
+    // 先 readDocument 探一下存在性：不存在时 registry 抛 `agent-preset/not-found`
+    // （`index.ts:236-239`），这比让 acquireScope 抛更好定位。它的返回值（YAML）这里用不上。
+    try {
+      await presets.readDocument(id)
+    } catch (error) {
+      this.warn('preset-document', error)
+      return { available: false, reason: 'unknown-preset', presetId: id }
+    }
+    let lease
+    try {
+      lease = await presets.acquireScope(id)
+    } catch (error) {
+      // broken 预设会在这里抛 `agent-preset/invalid`（`index.ts:254-260`）。
+      this.warn('preset-scope', error)
+      return { available: false, reason: 'no-scope', presetId: id }
+    }
+    try {
+      // 有没有 systemPrompt 也要在服务里挡：它缺失时 assemble 根本不存在。
+      const systemPrompt = this.ctx.get('systemPrompt')
+      if (systemPrompt === undefined || systemPrompt === null || typeof systemPrompt.assemble !== 'function') {
+        return { available: false, reason: 'assemble-failed', presetId: id }
+      }
+      const current = await this.readCurrentPreset()
+      // 拿不到会话选择时退到全局默认模型：只有它才能给 `{{model}}` 一个值。
+      // 用默认值渲染出来的文本仍标 `modelAssumed`，别让用户以为那是本会话真实路由。
+      let modelSelection = current.modelSelection
+      let modelAssumed = modelSelection === null
+      if (modelSelection === null) modelSelection = this.defaultModelSelection()
+      const first = await this.assembleAndRender(systemPrompt, lease.key, modelSelection)
+      if (first.ok) {
+        return {
+          available: true,
+          presetId: id,
+          dsh: boundText(first.text),
+          sections: first.sections,
+          modelAssumed,
+        }
+      }
+      const missing = first.missingVariable
+      if (missing === undefined) return { available: false, reason: 'assemble-failed', presetId: id, detail: first.detail }
+      // 缺 model/provider：模型来源确实是问题所在。已经有 selection 却还缺值说明它不是
+      // model/provider（例如某预设引用了没人注册的变量），那属于装配失败而不是"缺模型"。
+      if (!MODEL_VARIABLES.includes(missing)) {
+        return { available: false, reason: 'assemble-failed', presetId: id, detail: first.detail }
+      }
+      // 会话里没有模型记录时，用全局默认模型的 selection 再试一次（计划里的兜底 ③）。
+      if (!modelAssumed) {
+        const fallback = this.defaultModelSelection()
+        if (fallback !== null) {
+          const retry = await this.assembleAndRender(systemPrompt, lease.key, fallback)
+          if (retry.ok) {
+            return {
+              available: true,
+              presetId: id,
+              dsh: boundText(retry.text),
+              sections: retry.sections,
+              modelAssumed: true,
+            }
+          }
+          if (retry.missingVariable === undefined || !MODEL_VARIABLES.includes(retry.missingVariable)) {
+            return { available: false, reason: 'assemble-failed', presetId: id, detail: retry.detail }
+          }
+        }
+      }
+      return { available: false, reason: 'needs-model', presetId: id }
+    } finally {
+      await this.releaseScope(lease)
+    }
+  }
+
+  /**
+   * 装配 + 渲染一次，把失败收敛成结构化结果（不往外抛）。
+   *
+   * @param systemPrompt `ctx.get('systemPrompt')`。
+   * @param scope `acquireScope` 给的 ScopeKey。
+   * @param modelSelection 模型选择，或 null。
+   * @returns `{ok:true,text,sections}` 或 `{ok:false,missingVariable?,detail}`。
+   */
+  async assembleAndRender(systemPrompt, scope, modelSelection) {
+    let assembly
+    try {
+      // 上下文只有这两个键 —— **没有 agent**，这是零副作用的全部要点（见 getPresetPreview）。
+      // 显式写 `modelSelection: null` 而不是省略：null 与"没提供"对官方 provider 等价
+      // （`context.modelSelection?.x` 都是 undefined），但线上测试要能断言这个键存在。
+      assembly = await systemPrompt.assemble({ scope, modelSelection })
+    } catch (error) {
+      this.warn('preset-assemble', error)
+      return { ok: false, detail: error?.message ?? String(error) }
+    }
+    let text
+    try {
+      text = renderSections(assembly)
+    } catch (error) {
+      this.warn('preset-render', error)
+      return { ok: false, missingVariable: missingVariableOf(error), detail: error?.message ?? String(error) }
+    }
+    const sections = []
+    const list = Array.isArray(assembly?.sections) ? assembly.sections : []
+    for (const section of list) {
+      if (section === null || typeof section !== 'object') continue
+      if (typeof section.name !== 'string') continue
+      sections.push({ name: section.name })
+    }
+    return { ok: true, text, sections }
+  }
+
+  /** 全局默认模型选择；服务未挂载或读失败时 null（`dsh-agent-default-model/src/index.ts:67`）。 */
+  defaultModelSelection() {
+    const service = this.ctx.get('agentDefaultModel')
+    if (service === undefined || service === null || typeof service.currentSelection !== 'function') return null
+    try {
+      // 注意这里是 `currentSelection()` 的**裸 selection**（`{provider, model, reasoningEffort?}`），
+      // 不是投影的 `{lastUsed, next}` —— 用错形状会静默拿到 null，`{{model}}` 就永远缺值。
+      return selectionOf(service.currentSelection())
+    } catch {
+      return null
+    }
+  }
+
+  /**
+   * 归还 `acquireScope` 的引用计数。
+   *
+   * 为什么不放掉会出事：`generation.users` 不掉就永远 `collect()` 不回收
+   * （`dsh-agent-preset-registry/src/index.ts:164-168`），每个预设的 scope 会一直挂着。
+   * 释放失败只告警 —— 预览本身已经成功了，不能因为回收失败让整次调用变成错误。
+   */
+  async releaseScope(lease) {
+    if (lease === null || typeof lease !== 'object') return
+    try {
+      const dispose = lease[Symbol.asyncDispose]
+      if (typeof dispose === 'function') {
+        await dispose.call(lease)
+        return
+      }
+      if (typeof lease.dispose === 'function') {
+        await lease.dispose()
+        return
+      }
+      const syncDispose = lease[Symbol.dispose]
+      if (typeof syncDispose === 'function') syncDispose.call(lease)
+    } catch (error) {
+      this.warn('preset-release', error)
+    }
+  }
+
+  /**
    * 活会话里找最近一个真有 system 提示词的。
    *
    * 从末尾（最新）往前扫：用户要看的是"我刚才那次请求到底收到了什么"，
@@ -631,6 +1141,8 @@ Object.defineProperty(OverclockService.prototype, REMOTE_METHODS, {
       { method: 'getInjection', invocation: { kind: 'direct' } },
       { method: 'setInjection', invocation: { kind: 'direct' } },
       { method: 'getPromptPreview', invocation: { kind: 'direct' } },
+      { method: 'getPresetCatalog', invocation: { kind: 'direct' } },
+      { method: 'getPresetPreview', invocation: { kind: 'direct' } },
     ],
   },
 })
@@ -661,3 +1173,11 @@ export const inject = ['systemPrompt']
 
 /** 默认注入文本对外导出：测试与 README 需要引用同一份常量，避免两处漂移。 */
 export { DEFAULT_INSTRUCTIONS }
+
+/**
+ * `renderSections` 对外导出，只给测试用。
+ *
+ * 它的唯一用途是被 §19 拿官方 `renderPrompt` 逐字符比对 —— 这条等价关系是
+ * "插件不能 import 官方包"这个约束下最大的风险点，必须能直接断言。
+ */
+export { renderSections }

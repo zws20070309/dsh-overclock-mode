@@ -53,7 +53,7 @@ async function boot(remoteImpl) {
   let currentSlot = ''
 
   const api = {}
-  for (const name of ['getInjection', 'setInjection', 'getPromptPreview']) {
+  for (const name of ['getInjection', 'setInjection', 'getPromptPreview', 'getPresetCatalog', 'getPresetPreview']) {
     api[name] = async (...args) => {
       calls.push([name, ...args])
       return remoteImpl[name](...args)
@@ -160,6 +160,31 @@ function healthyRemote(overrides = {}) {
         injection: { custom: 'EXISTING CUSTOM', mode: 'both', degraded: false },
       },
     }),
+    // v1.4：默认 catalog 是"standard + ptc + mine"三个，当前会话用 ptc，默认 standard。
+    getPresetCatalog: async () => ({
+      ok: true,
+      value: {
+        available: true,
+        defaultId: 'standard',
+        sessionPresetId: 'ptc',
+        presets: [
+          { id: 'standard', name: null, broken: null, builtin: true },
+          { id: 'ptc', name: null, broken: null, builtin: true },
+          { id: 'mine', name: '我的预设', broken: null, builtin: false },
+        ],
+      },
+    }),
+    // 文本里带上 presetId，才能验出"DSH 那块显示的是**这个**预设的内容"。
+    getPresetPreview: async (presetId) => ({
+      ok: true,
+      value: {
+        available: true,
+        presetId,
+        dsh: { text: 'PRESET(' + presetId + ')', truncated: false, total: 8 + presetId.length },
+        sections: [{ name: 'harness:identity' }],
+        modelAssumed: false,
+      },
+    }),
   }
   return { ...base, ...overrides }
 }
@@ -225,7 +250,9 @@ function healthyRemote(overrides = {}) {
   }
 }
 
-// ── 4. P2 回归：两栏「复制全部」必须各复制各的栏，且复制全文而不是显示值 ──────────
+// ── 4. P2 回归：两块「复制全部」必须各复制各的块，且复制全文而不是显示值 ──────────
+// v1.4 起"DSH 自身系统提示词"那块的内容来自 getPresetPreview，所以超长文本要由
+// getPresetPreview 的桩给，不能再塞给 getPromptPreview.dsh（那个字段已经不渲染了）。
 {
   const BIG = 'P'.repeat(25000)
   const BIG_DSH = 'D'.repeat(30000)
@@ -241,28 +268,39 @@ function healthyRemote(overrides = {}) {
           injection: { custom: '', mode: 'custom-only', degraded: false },
         },
       }),
+      getPresetPreview: async (presetId) => ({
+        ok: true,
+        value: {
+          available: true,
+          presetId,
+          dsh: { text: BIG_DSH, truncated: false, total: BIG_DSH.length },
+          sections: [],
+          modelAssumed: false,
+        },
+      }),
     }),
   )
   try {
     const tree = await settle()
     const buttons = collectCopyButtons(tree, t)
-    assert.equal(buttons.length, 2, '两栏都截断 → 两个「复制全部」')
+    assert.equal(buttons.length, 2, '两块都截断 → 两个「复制全部」')
 
     buttons[0].props.onClick()
     buttons[1].props.onClick()
     await new Promise((resolve) => setImmediate(resolve))
 
     assert.equal(clipboardWrites.length, 2, '两次点击各写一次剪贴板')
-    // 顺序即左栏、右栏；内容必须整份，而不是 20000 字符的显示值。
-    assert.equal(clipboardWrites[0], BIG, '左栏复制的是左栏全文')
-    assert.equal(clipboardWrites[1], BIG_DSH, '右栏复制的是右栏全文（不是左栏，也不是截断值）')
-    assert.notEqual(clipboardWrites[0], clipboardWrites[1], '两栏内容不同')
+    // 顺序即本插件注入、DSH 自身；内容必须整份，而不是 20000 字符的显示值。
+    assert.equal(clipboardWrites[0], BIG, '本插件那块复制的是全文')
+    assert.equal(clipboardWrites[1], BIG_DSH, 'DSH 那块复制的是全文（不是另一块，也不是截断值）')
+    assert.notEqual(clipboardWrites[0], clipboardWrites[1], '两块内容不同')
   } finally {
     restore()
   }
 }
 
 // ── 5. P2 回归：显示的总长用宿主报告的 total，不是收到的长度 ────────────────────
+// v1.4：这条现在落在 presetView 上（DSH 那块的内容来自 getPresetPreview）。
 {
   const { runtime, t, settle, restore } = await boot(
     healthyRemote({
@@ -272,9 +310,19 @@ function healthyRemote(overrides = {}) {
           sessionId: '0913a3cd-e824-45e6-9f9f-927295338d12',
           enabled: true,
           plugin: { text: 'P', truncated: false, total: 1 },
-          // 宿主已把它截到 200000，但真实长度是 250000 —— 页面必须显示 250000。
-          dsh: { available: true, source: 'live', text: 'D'.repeat(200000), truncated: true, total: 250000 },
+          dsh: { available: true, source: 'live', text: 'D', truncated: false, total: 1 },
           injection: { custom: '', mode: 'custom-only', degraded: false },
+        },
+      }),
+      getPresetPreview: async (presetId) => ({
+        ok: true,
+        value: {
+          available: true,
+          presetId,
+          // 宿主已把它截到 200000，但真实长度是 250000 —— 页面必须显示 250000。
+          dsh: { text: 'D'.repeat(200000), truncated: true, total: 250000 },
+          sections: [],
+          modelAssumed: false,
         },
       }),
     }),
@@ -284,10 +332,10 @@ function healthyRemote(overrides = {}) {
     const text = allText(tree)
     assert.ok(text.includes('250000'), '显示宿主报告的真实总长 250000')
     assert.ok(!text.includes('200000'), '不能把传输后收到的 200000 当成总长')
-    // 只有右栏被截断 → 只有一个「复制全部」。
+    // 只有 DSH 那块被截断 → 只有一个「复制全部」。
     const buttons = collectCopyButtons(tree, t).length
 
-    assert.equal(buttons, 1, '只有右栏被截断时只给右栏按钮')
+    assert.equal(buttons, 1, '只有 DSH 那块被截断时只给它按钮')
   } finally {
     restore()
   }
@@ -306,9 +354,19 @@ function healthyRemote(overrides = {}) {
           sessionId: '0913a3cd-e824-45e6-9f9f-927295338d12',
           enabled: true,
           plugin: { text: 'P', truncated: false, total: 1 },
-          // 收到的只有 500 字符（远小于 20000），但宿主说"我截了，真实长度 5000000"。
-          dsh: { available: true, source: 'live', text: 'D'.repeat(500), truncated: true, total: 5000000 },
+          dsh: { available: true, source: 'live', text: 'D', truncated: false, total: 1 },
           injection: { custom: '', mode: 'custom-only', degraded: false },
+        },
+      }),
+      getPresetPreview: async (presetId) => ({
+        ok: true,
+        value: {
+          available: true,
+          presetId,
+          // 收到的只有 500 字符（远小于 20000），但宿主说"我截了，真实长度 5000000"。
+          dsh: { text: 'D'.repeat(500), truncated: true, total: 5000000 },
+          sections: [],
+          modelAssumed: false,
         },
       }),
     }),
@@ -322,15 +380,15 @@ function healthyRemote(overrides = {}) {
     // 有截断就必须给「复制全部」。
     const buttons = collectCopyButtons(tree, t).length
 
-    assert.equal(buttons, 1, '宿主截断也要给右栏「复制全部」')
+    assert.equal(buttons, 1, '宿主截断也要给 DSH 那块「复制全部」')
   } finally {
     restore()
   }
 }
 
-// ── 7. 左栏（本插件文本）显示的总长也要用宿主报告的 total ──────────────────────
+// ── 7. 本插件那块显示的总长也要用宿主报告的 total ──────────────────────────────
 // 复核实测（第三轮 M5）：把 `pv.pluginTotal` 换成 `pv.pluginShown.total` 时三套测试全绿
-// —— 说明左栏这条路径原本没有任何护栏。用户把自定义文本填成几十万字符时，
+// —— 说明本插件这条路径原本没有任何护栏。用户把自定义文本填成几十万字符时，
 // 显示的总长会少报成 200000（传输上限）而不是真实长度。
 {
   const { runtime, t, settle, restore } = await boot(
@@ -351,17 +409,203 @@ function healthyRemote(overrides = {}) {
   try {
     const tree = await settle()
     const text = allText(tree)
-    assert.ok(text.includes('5000000'), '左栏显示宿主报告的真实总长 5000000')
+    assert.ok(text.includes('5000000'), '本插件那块显示宿主报告的真实总长 5000000')
     assert.ok(text.includes(t('settings.previewTruncated').replace('{total}', '5000000')),
-      '左栏也必须出现"共 5000000 字符，已截断"')
-    // 右栏没截断 → 只该有左栏那一个「复制全部」。
-    assert.equal(collectCopyButtons(tree, t).length, 1, '只有左栏截断时只给左栏按钮')
+      '本插件那块也必须出现"共 5000000 字符，已截断"')
+    // DSH 那块没截断（默认桩的 PRESET(ptc) 只有十几个字符）→ 只该有本插件那一个「复制全部」。
+    assert.equal(collectCopyButtons(tree, t).length, 1, '只有本插件那块截断时只给它按钮')
   } finally {
     restore()
   }
 }
 
-// ── 8. hooks 运行时自身的回归：不同组件之间不能串状态 ─────────────────────────
+// ── 8. v1.4：挂载就拉 catalog，初始选中"当前会话那个预设" ──────────────────────
+{
+  const { runtime, t, calls, settle, restore } = await boot(healthyRemote())
+  try {
+    const tree = await settle()
+
+    // (a) 挂载时必须调 getPresetCatalog（零参数）。
+    const catalogCalls = calls.filter((c) => c[0] === 'getPresetCatalog')
+    assert.equal(catalogCalls.length, 1, '挂载时调一次 getPresetCatalog')
+    assert.equal(catalogCalls[0].length, 1, 'getPresetCatalog 零参数（数组里只有方法名）')
+
+    // (b) 初始选中 = sessionPresetId（ptc），不是 defaultId（standard）。
+    const select = runtime.find(tree, (n) => n.type === 'select')
+    assert.ok(select, '页面上有原生 select')
+    assert.equal(select.props.value, 'ptc', '初始停在"当前会话"用的那个预设上')
+
+    // (c) catalog 到手之后，必须为这个预设真的发一次 getPresetPreview。
+    const previewCalls = calls.filter((c) => c[0] === 'getPresetPreview')
+    assert.equal(previewCalls.length, 1, 'catalog 到手后自动拉一次预设预览')
+    assert.deepEqual(previewCalls[0].slice(1), ['ptc'], '拉的是 sessionPresetId=ptc')
+
+    // (d) DSH 那块显示的是 getPresetPreview 的内容，且**不是** getPromptPreview 的 dsh。
+    const text = allText(tree)
+    assert.ok(text.includes('PRESET(ptc)'), 'DSH 那块的内容来自 getPresetPreview')
+    assert.ok(!text.includes('DSH TEXT'),
+      'getPromptPreview 的 dsh 字段不渲染（那是"最近一次真实装配"，不是"这个预设会注入什么"）')
+  } finally {
+    restore()
+  }
+}
+
+// ── 9. v1.4：切换 select 真的发出 getPresetPreview('ptc')，且过程有 loading 态 ───
+// 为什么这条必须走真交互：切预设是"用户动一下"才发生的事，
+// 首屏渲染测试永远看不到 onChange 里到底发了什么、loading 会不会闪。
+{
+  /** 让 getPresetPreview 挂住，方便在中途观察 loading 态。 */
+  let release
+  const gate = new Promise((resolve) => { release = resolve })
+  const { runtime, t, calls, settle, restore } = await boot(
+    healthyRemote({
+      getPresetPreview: async (presetId) => {
+        await gate
+        return {
+          ok: true,
+          value: {
+            available: true,
+            presetId,
+            dsh: { text: 'PRESET(' + presetId + ')', truncated: false, total: 20 },
+            sections: [{ name: 'harness:identity' }],
+            modelAssumed: false,
+          },
+        }
+      },
+    }),
+  )
+  try {
+    // 首屏：catalog 到手，但预设预览挂在那里 → 必须是 loading 态，不能一块空白。
+    let tree = await settle()
+    assert.ok(allText(tree).includes(t('settings.presetLoading')), '预设预览进行中要显示 loading')
+    // 选中的值已经是 ptc（乐观），但内容还没到。
+    const select = runtime.find(tree, (n) => n.type === 'select')
+    assert.equal(select.props.value, 'ptc')
+    assert.equal(select.props.disabled, true, 'loading 期间锁住选择器，避免连点堆请求')
+
+    release()
+    tree = await settle()
+    assert.ok(allText(tree).includes('PRESET(ptc)'), 'loading 结束后显示出内容')
+    assert.ok(!allText(tree).includes(t('settings.presetLoading')), 'loading 结束后要撤掉提示')
+
+    // 切到另一个预设：必须真的发出 getPresetPreview('mine')。
+    const before = calls.filter((c) => c[0] === 'getPresetPreview').length
+    const nextSelect = runtime.find(tree, (n) => n.type === 'select')
+    assert.equal(nextSelect.props.disabled, false, '空闲时选择器可用')
+    nextSelect.props.onChange({ target: { value: 'mine' } })
+    tree = await settle()
+
+    const previewCalls = calls.filter((c) => c[0] === 'getPresetPreview')
+    assert.ok(previewCalls.length > before, '切换必须再发一次 getPresetPreview')
+    assert.deepEqual(previewCalls[previewCalls.length - 1].slice(1), ['mine'], '发的是新选中的预设 id')
+    assert.ok(allText(tree).includes('PRESET(mine)'), '切完显示新预设的内容')
+    assert.ok(!allText(tree).includes('PRESET(ptc)'), '旧内容必须被换掉，不能两块并存')
+
+    // 切成同一个值不该重复发请求（避免无意义往返）。
+    const stable = calls.filter((c) => c[0] === 'getPresetPreview').length
+    runtime.find(tree, (n) => n.type === 'select').props.onChange({ target: { value: 'mine' } })
+    await settle()
+    assert.equal(calls.filter((c) => c[0] === 'getPresetPreview').length, stable,
+      '选同一个预设不重复发请求')
+  } finally {
+    restore()
+  }
+}
+
+// ── 10. v1.4：「刷新预览」同时重拉 catalog 与当前预设 ────────────────────────────
+{
+  const { runtime, t, calls, settle, restore } = await boot(healthyRemote())
+  try {
+    let tree = await settle()
+    const before = {
+      catalog: calls.filter((c) => c[0] === 'getPresetCatalog').length,
+      preset: calls.filter((c) => c[0] === 'getPresetPreview').length,
+      preview: calls.filter((c) => c[0] === 'getPromptPreview').length,
+    }
+    const refresh = runtime.find(tree, (n) => n.type === 'button' && textOf(n) === t('settings.previewRefresh'))
+    assert.ok(refresh, '有「刷新预览」按钮')
+    refresh.props.onClick()
+    tree = await settle()
+
+    assert.ok(calls.filter((c) => c[0] === 'getPresetCatalog').length > before.catalog,
+      '刷新要重拉 catalog（新建/删除的预设才会出现）')
+    assert.ok(calls.filter((c) => c[0] === 'getPresetPreview').length > before.preset,
+      '刷新要重拉当前预设的提示词')
+    assert.ok(calls.filter((c) => c[0] === 'getPromptPreview').length > before.preview,
+      '刷新也要重拉本插件注入那块')
+    // 刷新后仍然停在原来那个预设上，不能跳回 defaultId。
+    assert.equal(runtime.find(tree, (n) => n.type === 'select').props.value, 'ptc',
+      '刷新保留当前选中的预设')
+  } finally {
+    restore()
+  }
+}
+
+// ── 11. v1.4：broken 预设置灰不可选；「不可用」标记要上屏 ────────────────────────
+{
+  const { runtime, t, settle, restore } = await boot(
+    healthyRemote({
+      getPresetCatalog: async () => ({
+        ok: true,
+        value: {
+          available: true,
+          defaultId: 'standard',
+          sessionPresetId: null,
+          presets: [
+            { id: 'standard', name: null, broken: null, builtin: true },
+            { id: 'busted', name: '坏预设', broken: 'missing plugin', builtin: false },
+          ],
+        },
+      }),
+    }),
+  )
+  try {
+    const tree = await settle()
+    const options = []
+    const walk = (item) => {
+      if (item === null || item === undefined) return
+      if (Array.isArray(item)) {
+        for (const child of item) walk(child)
+        return
+      }
+      if (typeof item !== 'object') return
+      if (item.type === 'option') options.push(item)
+      for (const child of item.children ?? []) walk(child)
+    }
+    walk(tree)
+    assert.equal(options.length, 2, '两个预设两个选项')
+    assert.equal(options[1].props.disabled, true, 'broken 项 disabled')
+    assert.equal(options[0].props.disabled, false, '正常项可选')
+    assert.ok(textOf(options[1]).includes(t('settings.presetBroken')), 'broken 项带「不可用」标记')
+    // 没有 sessionPresetId 时退回 defaultId。
+    assert.equal(runtime.find(tree, (n) => n.type === 'select').props.value, 'standard',
+      '没有当前会话预设时用 defaultId')
+  } finally {
+    restore()
+  }
+}
+
+// ── 12. v1.4：catalog 拉不到时不能让设置页白屏，其它功能照常 ──────────────────────
+{
+  const { runtime, t, settle, restore } = await boot(
+    healthyRemote({
+      getPresetCatalog: async () => { throw new Error('agentPresets is not available') },
+    }),
+  )
+  try {
+    const tree = await settle()
+    // 页面仍然画出来了，本插件注入那块照常显示。
+    assert.ok(allText(tree).includes('PLUGIN TEXT'), 'catalog 挂了，本插件注入那块照常显示')
+    // 没有选项时不给空 select，改给一句说明。
+    assert.equal(runtime.find(tree, (n) => n.type === 'select'), undefined, '没有 catalog 就不画空 select')
+    assert.ok(allText(tree).includes(t('settings.presetLabel')) || allText(tree).includes(t('settings.presetNone')),
+      '要有一句说明，不能留一块空白')
+  } finally {
+    restore()
+  }
+}
+
+// ── 13. hooks 运行时自身的回归：不同组件之间不能串状态 ─────────────────────────
 // 这里踩过一次真 bug：旧实现把 hooks/deps 放在一张全局表里，于是同一个文件里
 // 先跑过的组件会让后跑的组件读到它的状态（实测：一个跑到 51 的组件让另一个本该是 3 的也读到 51）。
 // 那种错误会让交互测试给出**看似正常但完全错位**的结论，所以单独钉住。
