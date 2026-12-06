@@ -92,6 +92,43 @@ const remoteStub = {
     calls.push(['getPromptPreview'])
     return { ok: true, value: PREVIEW_OFF }
   },
+  async getPresetCatalog() {
+    calls.push(['getPresetCatalog'])
+    return { ok: true, value: CATALOG }
+  },
+  async getPresetPreview(presetId) {
+    calls.push(['getPresetPreview', presetId])
+    return { ok: true, value: PRESET_PREVIEW }
+  },
+}
+
+/**
+ * 预设目录桩：四个预设正好把三种标记全覆盖。
+ *   · `standard` 内置、无 name → 显示 id + 「（内置）」
+ *   · `ptc`      内置 + 当前会话 → 「ptc（内置）· 当前会话」
+ *   · `mine`     用户自建（带 name）
+ *   · `broken-one` 装不起来 → 「（不可用）」且 disabled
+ */
+const CATALOG = {
+  available: true,
+  defaultId: 'standard',
+  sessionPresetId: 'ptc',
+  sessionId: '0913a3cd-e824-45e6-9f9f-927295338d12',
+  presets: [
+    { id: 'standard', name: null, description: null, order: 0, broken: null, builtin: true },
+    { id: 'ptc', name: null, description: null, order: 1, broken: null, builtin: true },
+    { id: 'mine', name: '我的预设', description: null, order: 2, broken: null, builtin: false },
+    { id: 'broken-one', name: '坏预设', description: null, order: 3, broken: 'missing plugin', builtin: false },
+  ],
+}
+
+/** 预设预览桩：三段 name 用来验「段落结构」那一行。 */
+const PRESET_PREVIEW = {
+  available: true,
+  presetId: 'ptc',
+  dsh: { text: 'PRESET TEXT', total: 11, truncated: false },
+  sections: [{ name: 'harness:identity' }, { name: 'preset:extra' }],
+  modelAssumed: false,
 }
 
 /**
@@ -164,12 +201,13 @@ assert.equal(locales.get('overclock').en.label, 'Overclock')
 
 // Remote 贡献。
 assert.equal(mounted.package, '@zws/dsh-overclock-mode')
-// 方法名序列即线缆契约：前三个是 v1.2 的按会话开关，后三个是 v1.3 的注入配置与预览。
+// 方法名序列即线缆契约：前三个是 v1.2 的按会话开关，接着三个是 v1.3 的注入配置与预览，
+// 最后两个是 v1.4 的按预设枚举与无副作用预览。
 assert.deepEqual(plain(mounted.descriptors.map((d) => d.method)),
-  ['getState', 'setEnabled', 'toggle', 'getInjection', 'setInjection', 'getPromptPreview'])
-// 6 条，一条都不能少也不能多（任务描述里写的"7 条"是笔误：
-// 定稿计划第三章的接口表就是 getState/setEnabled/toggle + 3 个新方法 = 6 条）。
-assert.equal(mounted.descriptors.length, 6, 'descriptor 数量')
+  ['getState', 'setEnabled', 'toggle', 'getInjection', 'setInjection', 'getPromptPreview',
+    'getPresetCatalog', 'getPresetPreview'])
+// 8 条，一条都不能少也不能多。
+assert.equal(mounted.descriptors.length, 8, 'descriptor 数量')
 for (const descriptor of mounted.descriptors) {
   assert.equal(descriptor.service, 'overclock')
   assert.equal(descriptor.namespace, 'overclock')
@@ -193,6 +231,9 @@ assert.deepEqual(plain(mounted.descriptors[2].parameters.map((p) => p.wire)), ['
 assert.equal(mounted.descriptors[3].parameters.length, 0, 'getInjection 零参数')
 assert.deepEqual(plain(mounted.descriptors[4].parameters.map((p) => p.wire)), ['injection'])
 assert.equal(mounted.descriptors[5].parameters.length, 0, 'getPromptPreview 零参数')
+// v1.4：catalog 零参数、preset 预览单参数。写错任一条 → $mount 整体 reject。
+assert.equal(mounted.descriptors[6].parameters.length, 0, 'getPresetCatalog 零参数')
+assert.deepEqual(plain(mounted.descriptors[7].parameters.map((p) => p.wire)), ['presetId'])
 
 // strict codec 必须真的能校验：坏输入抛错，好输入原样通过。
 const sessionCodec = mounted.descriptors[0].parameters[0].codec
@@ -206,6 +247,11 @@ const injectionCodec = mounted.descriptors[4].parameters[0].codec
 assert.deepEqual(plain(injectionCodec.create().parse({ custom: 'x', mode: 'both' })), { custom: 'x', mode: 'both' })
 assert.throws(() => injectionCodec.create().parse(null), /expected an injection object/)
 assert.throws(() => injectionCodec.create().parse([]), /expected an injection object/)
+// getPresetPreview 的入参 codec：非空字符串放过，空串/null 挡住。
+const presetIdCodec = mounted.descriptors[7].parameters[0].codec
+assert.equal(presetIdCodec.create().parse('ptc'), 'ptc')
+assert.throws(() => presetIdCodec.create().parse(''), /non-empty preset id/)
+assert.throws(() => presetIdCodec.create().parse(null), /non-empty preset id/)
 
 // 槽位注册。
 assert.equal(registered.options.name, 'conversation.input.left')
@@ -660,6 +706,31 @@ const textOf = (node) => (node.children ?? [])
 /** 「页面上有没有这段文字」—— 子节点里可能是数组（MODES.map / 条件 null），一律拍平。 */
 const hasText = (tree, needle) => findNode(tree, (n) => textOf(n).includes(needle)).length > 0
 
+/**
+ * 按 DOM 顺序拼出整棵树的文字。
+ *
+ * 与 `hasText` 的分工：那个回答"有没有"，这个回答"谁先谁后" ——
+ * 预览区三块（选择器 / 本插件注入 / DSH 自身）的顺序感只能用线性顺序断言。
+ */
+function allText(tree) {
+  const out = []
+  const walk = (item) => {
+    if (item === null || item === undefined || item === false) return
+    if (Array.isArray(item)) {
+      for (const child of item) walk(child)
+      return
+    }
+    if (typeof item === 'string' || typeof item === 'number') {
+      out.push(String(item))
+      return
+    }
+    if (typeof item !== 'object') return
+    for (const child of item.children ?? []) walk(child)
+  }
+  walk(tree)
+  return out.join('\n')
+}
+
 /** 一份"空自定义 + 开关关着"的页面状态：正好把三条要求压在一起。 */
 const baseView = {
   t: settingsT,
@@ -677,6 +748,12 @@ const baseView = {
     preview: PREVIEW_OFF,
     previewPhase: 'idle',
     previewError: '',
+    // v1.4：catalog 到手、选中 ptc、该预设的提示词也到手（都 idle）。
+    catalog: CATALOG,
+    preset: PRESET_PREVIEW,
+    presetId: 'ptc',
+    presetPhase: 'idle',
+    presetError: '',
   },
   onCustom() {},
   onMode() {},
@@ -684,7 +761,8 @@ const baseView = {
   onReset() {},
   onCopyToCustom() {},
   onCopyPlugin() {},
-  onCopyDsh() {},
+  onCopyPreset() {},
+  onPreset() {},
   onRefresh() {},
 }
 
@@ -711,7 +789,12 @@ assert.equal(filledCustomRadio.props.disabled, false, '写了内容之后「仅�
 const preNodes = findNode(emptyTree, (n) => n.type === 'pre')
 const preTexts = preNodes.map(textOf)
 assert.ok(preTexts.includes('PLUGIN TEXT'), '开关关着也必须显示插件将要注入的文本')
-assert.ok(preTexts.includes('DSH TEXT'), 'DSH 自身系统提示词单独一栏')
+// v1.4：DSH 那块的内容现在来自 getPresetPreview，不再来自 getPromptPreview 的 dsh 字段。
+// 两个桩故意给不同文本（PREVIEW_OFF.dsh='DSH TEXT' / PRESET_PREVIEW.dsh='PRESET TEXT'），
+// 这样"读了哪一个"是可以被断言出来的。
+assert.ok(preTexts.includes('PRESET TEXT'), 'DSH 那块来自 getPresetPreview')
+assert.ok(!preTexts.includes('DSH TEXT'),
+  'getPromptPreview 的 dsh 字段不再渲染（它描述"最近一次真实装配"，与"这个预设会注入什么"是两个问题）')
 assert.ok(findNode(emptyTree, (n) => textOf(n) === settingsT('settings.switchOffHint')).length > 0,
   '开关关着要有 switchOffHint 那一行')
 
@@ -738,8 +821,8 @@ assert.ok(findNode(hugeTree, (n) => textOf(n).includes(String(MAX_CHARS + 5000))
   '要显示"共 N 字符，已截断"')
 assert.ok(findNode(hugeTree, (n) => textOf(n) === settingsT('settings.copyAll')).length > 0,
   '截断后要有「复制全部」')
-// 「复制全部」必须按栏分开：两栏各自截断就各自给按钮，且各自绑到自己的回调。
-// 曾经整页只有一个按钮、永远复制左栏，右栏截断时点它只拿到左栏那几十个字符。
+// 「复制全部」必须按块分开：两块各自截断就各自给按钮，且各自绑到自己的回调。
+// 曾经整页只有一个按钮、永远复制一块，另一块截断时点它只拿到几十个字符。
 {
   const bothHuge = renderSettings({
     ...baseView,
@@ -748,18 +831,22 @@ assert.ok(findNode(hugeTree, (n) => textOf(n) === settingsT('settings.copyAll'))
       preview: {
         ...PREVIEW_OFF,
         plugin: { text: 'z'.repeat(MAX_CHARS + 5000) },
-        dsh: { available: true, source: 'surface', text: 'y'.repeat(MAX_CHARS + 9000) },
+      },
+      // v1.4：DSH 那块的长度现在由 preset 决定，所以要让**两个桩各自超长**。
+      preset: {
+        ...PRESET_PREVIEW,
+        dsh: { text: 'y'.repeat(MAX_CHARS + 9000) },
       },
     },
   })
   const copyButtons = findNode(bothHuge, (n) => n.type === 'button' && textOf(n) === settingsT('settings.copyAll'))
-  assert.equal(copyButtons.length, 2, '两栏都截断时应有 2 个「复制全部」')
+  assert.equal(copyButtons.length, 2, '两块都截断时应有 2 个「复制全部」')
   const handlers = copyButtons.map((n) => n.props.onClick)
-  assert.notEqual(typeof handlers[0], 'undefined', '左栏按钮有回调')
-  assert.notEqual(typeof handlers[1], 'undefined', '右栏按钮有回调')
+  assert.notEqual(typeof handlers[0], 'undefined', '本插件那块按钮有回调')
+  assert.notEqual(typeof handlers[1], 'undefined', '预设那块按钮有回调')
   assert.notEqual(handlers[0], handlers[1], '两个按钮不能绑同一个回调')
 }
-// 只有左栏截断时，只出现 1 个（右栏没截断就不给按钮）。
+// 只有本插件那块截断时，只出现 1 个（预设那块没截断就不给按钮）。
 {
   const onlyLeft = renderSettings({
     ...baseView,
@@ -768,12 +855,12 @@ assert.ok(findNode(hugeTree, (n) => textOf(n) === settingsT('settings.copyAll'))
       preview: {
         ...PREVIEW_OFF,
         plugin: { text: 'x'.repeat(MAX_CHARS + 10) },
-        dsh: { available: true, source: 'live', text: 'short' },
       },
+      preset: { ...PRESET_PREVIEW, dsh: { text: 'short', total: 5, truncated: false } },
     },
   })
   const btns = findNode(onlyLeft, (n) => n.type === 'button' && textOf(n) === settingsT('settings.copyAll'))
-  assert.equal(btns.length, 1, '只有左栏截断时只给左栏按钮')
+  assert.equal(btns.length, 1, '只有本插件那块截断时只给它按钮')
 }
 // 会话标识只露前 8 位 + source。id 与 source 由 fmt 拼进同一句「会话 {id}（{source}）」。
 assert.equal(findNode(hugeTree, (n) => textOf(n).includes('0913a3cd') && textOf(n).includes('surface')).length, 1,
@@ -814,9 +901,11 @@ const previewErrorTree = renderSettings({
   state: { ...baseView.state, preview: null, previewPhase: 'error', previewError: 'readSurface failed' },
 })
 assert.ok(hasText(previewErrorTree, 'readSurface failed'), '预览错误要带原因')
-// 错误态下不画空的预览两栏（页面上只剩出厂文本那个 pre）。
+// 错误态下不画空的预览块（页面上只剩出厂文本那个 pre）。
 assert.equal(findNode(previewErrorTree, (n) => n.props.className === 'dsh-oc-set-cols').length, 0,
   '没数据就不要画空的预览两栏')
+assert.equal(findNode(previewErrorTree, (n) => n.props.className === 'dsh-oc-set-block' && textOf(n).includes('PRESET TEXT')).length, 0,
+  '本插件那块没数据时不画空 pre')
 
 // ── 畸形 Remote 返回值不能让设置页白屏 ────────────────────────────────────────
 // preview 是跨进程来的：宿主正常路径不会给畸形形状，但一旦抛 TypeError，
@@ -845,6 +934,215 @@ const previewLoadingTree = renderSettings({
 })
 assert.ok(hasText(previewLoadingTree, settingsT('settings.previewLoading')), '预览有 loading 态')
 
+// ── v1.4 A：Agent 预设选择器 ────────────────────────────────────────────
+const { previewView, catalogView, presetView, pickPresetId, reasonText } = moduleExports.__internals
+
+// 选项数量与文本。四个预设 → 四个 option，顺序不能被打乱（宿主已按 order 排过，
+// 前端不再自己排：它是"宿主给什么就显示什么"，排序口径只有一处）。
+const selectNodes = findNode(emptyTree, (n) => n.type === 'select')
+assert.equal(selectNodes.length, 1, '页面上只有一个预设选择器')
+const selectNode = selectNodes[0]
+assert.equal(selectNode.props.className, 'dsh-oc-set-preset', '选择器用 token 化的类名')
+assert.equal(selectNode.props.id, 'dsh-oc-set-preset', 'select 与 label 的 htmlFor 对得上')
+assert.equal(selectNode.props.value, 'ptc', '选中项来自 state.presetId')
+const optionNodes = findNode(selectNode, (n) => n.type === 'option')
+assert.equal(optionNodes.length, 4, '选项数量 = catalog 里的预设数')
+assert.deepEqual(plain(optionNodes.map((o) => o.props.value)), ['standard', 'ptc', 'mine', 'broken-one'])
+assert.deepEqual(plain(optionNodes.map(textOf)), [
+  // 内置：name 为空 → 显示 id；加「（内置）」
+  'standard' + settingsT('settings.presetBuiltin'),
+  // 内置 + 当前会话
+  'ptc' + settingsT('settings.presetBuiltin') + settingsT('settings.presetCurrent'),
+  // 用户自建：显示 name，没有「内置」后缀
+  '我的预设',
+  // broken：带「（不可用）」
+  '坏预设' + settingsT('settings.presetBroken'),
+])
+// broken 项必须 disabled：装了只会报错，不能让人点。
+assert.equal(optionNodes[3].props.disabled, true, 'broken 预设置灰不可选')
+assert.equal(optionNodes.filter((o) => o.props.disabled === true).length, 1, '只有 broken 那一项被禁用')
+// 原生 <select>，不是自造下拉：页面上不该有 role=listbox 之类的自绘浮层。
+assert.equal(findNode(emptyTree, (n) => n.props.role === 'listbox').length, 0, '用原生 select，不自造下拉')
+
+// 选中的预设名要出现在 DSH 那块标题行里（计划里的「DSH 自身系统提示词 · ptc · N 字符」）。
+assert.ok(findNode(emptyTree, (n) => textOf(n) === 'mine').length === 0, '未选中的预设名不上屏')
+assert.ok(findNode(emptyTree, (n) => textOf(n) === 'ptc').length >= 1,
+  '选中的预设名要出现在标题行（空 name 时用 id）')
+
+// 没有 catalog 时不能抛，也不能给一个空 select（点了什么都没有）。
+for (const [name, catalog] of [
+  ['null', null],
+  ['数组', [1, 2]],
+  ['缺 presets', { available: true }],
+  ['presets 全是坏项', { available: true, presets: [null, 42, 'x'] }],
+  ['preset 缺 id', { available: true, presets: [{ name: 'x' }] }],
+  ['preset 是字符串', { available: true, presets: ['ptc'] }],
+  ['字符串', 'oops'],
+]) {
+  let tree
+  assert.doesNotThrow(() => {
+    tree = renderSettings({ ...baseView, state: { ...baseView.state, catalog, presetId: '' } })
+  }, 'catalog=' + name + ' 不该让渲染抛错')
+  assert.equal(tree.type, 'div', 'catalog=' + name + ' 仍渲染出外壳')
+  assert.ok(hasText(tree, settingsT('settings.nav')), 'catalog=' + name + ' 页面上仍有标题（没白屏）')
+  assert.equal(findNode(tree, (n) => n.type === 'select').length, 0,
+    'catalog=' + name + ' 时不给空 select，改为一句说明')
+}
+
+// catalogView 的收敛口径：坏项丢掉、名字空串归一成 null、缺 available 视为可用。
+assert.deepEqual(plain(catalogView(null)), { available: false, reason: '', presets: [], defaultId: null, sessionPresetId: null })
+assert.deepEqual(plain(catalogView([1])), { available: false, reason: '', presets: [], defaultId: null, sessionPresetId: null })
+assert.deepEqual(plain(catalogView({ presets: 'x' }).presets), [], 'presets 不是数组 → 空列表')
+{
+  const view = catalogView({
+    presets: [
+      null,
+      'ptc',
+      { name: '没有 id' },
+      { id: '' },
+      { id: 'ok', name: '', broken: '' },
+      { id: 'bad', name: 'B', broken: 'boom', builtin: true },
+    ],
+    defaultId: 42,
+    sessionPresetId: 'ok',
+    available: 'yes',
+  })
+  // null / 字符串 / 缺 id / 空 id 四项都被丢掉。
+  assert.deepEqual(plain(view.presets.map((p) => p.id)), ['ok', 'bad'])
+  assert.equal(view.presets[0].name, null, '空 name 归一成 null（显示时回退到 id）')
+  assert.equal(view.presets[0].broken, null, '空 broken 归一成 null')
+  assert.equal(view.presets[1].broken, 'boom')
+  assert.equal(view.presets[1].builtin, true)
+  assert.equal(view.defaultId, null, 'defaultId 不是字符串 → null')
+  assert.equal(view.sessionPresetId, 'ok')
+  assert.equal(view.available, true, 'available 只要不是 false 就算可用')
+  assert.equal(catalogView({ available: false, reason: 'no-preset-service' }).reason, 'no-preset-service')
+}
+
+// 初始选中：sessionPresetId → defaultId → 第一个；三档都跳过 broken。
+{
+  const base = { available: true, reason: '', defaultId: null, sessionPresetId: null, presets: [] }
+  const preset = (id, broken = null) => ({ id, name: null, broken, builtin: false })
+  assert.equal(pickPresetId({ ...base, presets: [preset('a'), preset('b')], sessionPresetId: 'b', defaultId: 'a' }), 'b',
+    '当前会话优先')
+  assert.equal(pickPresetId({ ...base, presets: [preset('a'), preset('b')], defaultId: 'b' }), 'b',
+    '没有会话预设时用 defaultId')
+  assert.equal(pickPresetId({ ...base, presets: [preset('a'), preset('b')] }), 'a', '都没有就用第一个')
+  assert.equal(pickPresetId({ ...base, presets: [preset('a', 'boom'), preset('b')] }), 'b', '第一个 broken 跳过')
+  assert.equal(pickPresetId({ ...base, presets: [preset('a', 'boom')], defaultId: 'a', sessionPresetId: 'a' }), null,
+    '全是 broken → 一个都不选')
+  assert.equal(pickPresetId({ ...base, presets: [] }), null, '空列表 → null')
+  // 会话预设指向一个不在列表里的 id（刚被删除）→ 退回 defaultId，不能选一个不存在的值。
+  assert.equal(pickPresetId({ ...base, presets: [preset('a')], sessionPresetId: 'gone', defaultId: 'a' }), 'a',
+    '会话预设已不存在时退回 defaultId')
+}
+
+// ── 单列结构：不许退回两栏 ──────────────────────────────────────────────
+// 用户原话「现在分成两列，非常不好看，请你解决」—— 这条要能被测出来，
+// 否则将来有人觉得"两栏更省空间"又能改回去，而测试全绿。
+assert.equal(findNode(emptyTree, (n) => n.props.className === 'dsh-oc-set-cols').length, 0,
+  '不存在 .dsh-oc-set-cols（两栏已删）')
+assert.equal(findNode(emptyTree, (n) => n.props.className === 'dsh-oc-set-col').length, 0,
+  '不存在 .dsh-oc-set-col')
+assert.ok(!SET_CSS.includes('.dsh-oc-set-cols'), 'CSS 里也不许留两栏规则')
+assert.ok(!SET_CSS.includes('.dsh-oc-set-col{'), 'CSS 里不许留两栏列规则')
+assert.ok(!SET_CSS.includes('grid-template-columns:1fr 1fr'), '不再有左右分栏的网格')
+const blockNodes = findNode(emptyTree, (n) => n.props.className === 'dsh-oc-set-block')
+assert.ok(blockNodes.length >= 2, '至少两块 .dsh-oc-set-block（本插件注入 + DSH 自身），当前 ' + blockNodes.length)
+// 顺序感：选择器 → 本插件注入 → DSH 自身系统提示词。
+// 用 `allText` 的线性顺序判定（DOM 顺序 = 阅读顺序）。
+const linearText = allText(emptyTree)
+const iPreset = linearText.indexOf(settingsT('settings.presetLabel'))
+const iPlugin = linearText.indexOf(settingsT('settings.previewPlugin'))
+const iDsh = linearText.indexOf(settingsT('settings.previewDsh'))
+assert.ok(iPreset >= 0 && iPlugin > iPreset && iDsh > iPlugin,
+  '顺序必须是：预设选择器 → 本插件注入 → DSH 自身，实际 ' + [iPreset, iPlugin, iDsh].join('/'))
+// 每块标题行都要带字数元信息（用同一个 .dsh-oc-set-block-head 承载，左边缘才对得齐）。
+const heads = findNode(emptyTree, (n) => n.props.className === 'dsh-oc-set-block-head')
+assert.ok(heads.length >= 2, '两块都有统一的标题行容器')
+for (const head of heads) {
+  assert.ok(findNode(head, (n) => n.props.className === 'dsh-oc-set-block-title').length === 1,
+    '标题行里正好一个标题')
+}
+// 字数元信息必须真的在标题行**里面**（而不是漂在外面），否则右边缘对不齐。
+assert.ok(SET_CSS.includes('.dsh-oc-set-block-meta{margin:0 0 0 auto'),
+  '字数元信息要推到行尾（左右边缘才对齐）')
+assert.ok(SET_CSS.includes('.dsh-oc-set-row + .dsh-oc-set-block{margin-top:12px}'),
+  '会话行与紧随其后的预览块之间要有间距（实测漏掉这条时是 0px）')
+// 那块不能再套 wrapper：套了就会踩 .dsh-oc-set-block:last-child 抹掉下边距（实测两块贴成 0px）。
+// 判定方式：找出"直接子节点里正好含两块 dsh-oc-set-block、自己又没类名"的那个 div。
+// （不能用 findNode 递归找：外层容器也会匹配到。）
+{
+  const wrappers = []
+  const walk = (node) => {
+    if (node === null || node === undefined || typeof node !== 'object') return
+    if (Array.isArray(node)) { for (const child of node) walk(child); return }
+    const kids = (node.children ?? []).flat(Infinity)
+      .filter((c) => c !== null && c !== undefined && typeof c === 'object')
+    const directBlocks = kids.filter((c) => c.props && c.props.className === 'dsh-oc-set-block').length
+    if (directBlocks >= 2 && (node.props === undefined || node.props.className === undefined)) wrappers.push(node)
+    for (const child of node.children ?? []) walk(child)
+  }
+  walk(emptyTree)
+  assert.equal(wrappers.length, 0, '两块预览不许共用一层无类名 wrapper（会让两块之间的间距变 0）')
+}
+
+// ── presetView：畸形预设预览也不能白屏 ────────────────────────────────────
+for (const [name, value] of [
+  ['null', null],
+  ['字符串', 'x'],
+  ['数组', [1]],
+  ['缺 dsh', { available: true }],
+  ['dsh 是数组', { available: true, dsh: [] }],
+  ['dsh.text 是对象', { available: true, dsh: { text: {} } }],
+  ['sections 是字符串', { available: true, dsh: { text: 'T' }, sections: 'x' }],
+  ['sections 含坏项', { available: true, dsh: { text: 'T' }, sections: [null, 42, { name: 'ok' }] }],
+]) {
+  let tree
+  assert.doesNotThrow(() => {
+    tree = renderSettings({ ...baseView, state: { ...baseView.state, preset: value } })
+  }, 'preset=' + name + ' 不该让渲染抛错')
+  assert.ok(hasText(tree, settingsT('settings.nav')), 'preset=' + name + ' 页面上仍有标题（没白屏）')
+}
+assert.deepEqual(plain(presetView({ available: true, sections: [null, { name: 'a' }, { name: 1 }] }).sections), ['a'],
+  'sections 只留 name 是字符串的那些')
+
+// 切预设时要有 loading 态（assemble 可能要几十上百毫秒，不能让人对着旧内容以为选错了）。
+const presetLoadingTree = renderSettings({
+  ...baseView,
+  state: { ...baseView.state, presetPhase: 'loading' },
+})
+assert.ok(hasText(presetLoadingTree, settingsT('settings.presetLoading')), '预设预览有 loading 态')
+// loading 期间保留上一份内容，不闪白。
+assert.ok(findNode(presetLoadingTree, (n) => n.type === 'pre' && textOf(n) === 'PRESET TEXT').length === 1,
+  'loading 期间不把已有内容抽掉')
+// 预设错误态可见。
+const presetErrorTree = renderSettings({
+  ...baseView,
+  state: { ...baseView.state, presetPhase: 'error', presetError: 'assemble exploded' },
+})
+assert.ok(hasText(presetErrorTree, 'assemble exploded'), '预设预览错误要带原因')
+
+// modelAssumed：装配用了占位模型时要明确说清楚（否则用户会以为 {{model}} 就是他实际那个）。
+const assumedTree = renderSettings({
+  ...baseView,
+  state: { ...baseView.state, preset: { ...PRESET_PREVIEW, modelAssumed: true } },
+})
+assert.ok(hasText(assumedTree, settingsT('settings.presetAssumedModel')), 'modelAssumed=true 要有一行说明')
+assert.ok(!hasText(emptyTree, settingsT('settings.presetAssumedModel')), 'modelAssumed=false 时不该出现')
+// 段落结构那一行：只列名字。
+assert.ok(hasText(emptyTree, settingsT('settings.previewSections').replace('{names}', 'harness:identity · preset:extra')),
+  '段落名要列出来')
+
+// reasonText：认识的翻人话，不认识的带上原文。
+// 这份清单必须与宿主 index.js 实际会返回的 reason 逐一对应（核对处：index.js:627/642/797/805/813/819/863）。
+for (const code of ['no-preset-service', 'list-failed', 'unknown-preset', 'no-scope', 'needs-model', 'assemble-failed']) {
+  assert.equal(reasonText(settingsT, code), settingsT('settings.reason.' + code), '认识的 reason 走文案：' + code)
+  assert.ok(!reasonText(settingsT, code).includes(code), '不许把机器码原样摆出来：' + code)
+}
+assert.ok(reasonText(settingsT, 'fresh-code').includes('fresh-code'), '未知 reason 要保留原文')
+assert.ok(reasonText(settingsT, '').length > 0, '空 reason 也要有一句可读的话，不能空白')
+
 // 出厂文本只读 + 有「复制到自定义框」按钮。
 assert.ok(preNodes.some((node) => textOf(node) === 'FACTORY TEXT'), '出厂文本是只读 pre')
 const textareas = findNode(emptyTree, (n) => n.type === 'textarea')
@@ -868,16 +1166,25 @@ const badComboTree = renderSettings({ ...baseView, state: { ...baseView.state, c
 const badComboSave = findNode(badComboTree, (n) => n.type === 'button' && textOf(n) === settingsT('settings.save'))[0]
 assert.equal(badComboSave.props.disabled, true, '空自定义 + custom-only 不许保存')
 
-// DSH 侧不可用时给降级说明，而不是空 pre。
+// 预设那块不可用时给降级说明，而不是空 pre。
+// v1.4：DSH 那块的可读性现在由 getPresetPreview 的 available/reason 决定。
 const noDshTree = renderSettings({
   ...baseView,
   state: {
     ...baseView.state,
-    preview: { ...PREVIEW_OFF, enabled: true, dsh: { available: false, reason: 'no session with a system message' } },
+    // 宿主给的机器码，界面必须翻成人话（不能把 `needs-model` 原样甩出来）。
+    preset: { available: false, reason: 'needs-model' },
   },
 })
-assert.ok(findNode(noDshTree, (n) => textOf(n).includes('no session with a system message')).length > 0,
-  'DSH 侧不可用要如实说明原因')
+assert.ok(findNode(noDshTree, (n) => textOf(n).includes(settingsT('settings.reason.needs-model'))).length > 0,
+  '预设不可用要如实说明原因（翻成人话）')
+assert.ok(!hasText(noDshTree, 'needs-model'), '不能把机器码 reason 原样摆给用户')
+// 未知 reason 也不能吞掉：原文要出现在括号里，否则以后宿主加新 code 就没线索。
+const unknownReasonTree = renderSettings({
+  ...baseView,
+  state: { ...baseView.state, preset: { available: false, reason: 'brand-new-code' } },
+})
+assert.ok(hasText(unknownReasonTree, 'brand-new-code'), '未知 reason 要把原文带上')
 
 // 组件本体走一遍：替身里 useState 直接返回初值、useEffect 空实现（不发请求），
 // 所以这里只能验"首帧形状不炸 + 首帧是 loading 态"，交互由上面的纯函数断言覆盖。
@@ -889,6 +1196,8 @@ const settingsTree = registeredSettings.component({
 assert.equal(settingsTree.type, 'div')
 assert.equal(settingsTree.props.className, 'dsh-oc-set')
 assert.ok(hasText(settingsTree, settingsT('settings.previewLoading')), '首帧处于预览 loading 态')
+// v1.4：预设预览首帧也是 loading（catalog 还没到），不能先画一个空 select 出来。
+assert.ok(hasText(settingsTree, settingsT('settings.presetLoading')), '首帧预设那块也是 loading 态')
 const initialSave = findNode(settingsTree, (n) => n.type === 'button' && textOf(n) === settingsT('settings.save'))[0]
 assert.equal(initialSave.props.disabled, true, '还没载入配置时不能保存')
 
@@ -929,6 +1238,17 @@ const requiredKeys = [
   'settings.previewPlugin', 'settings.previewDsh', 'settings.previewRefresh',
   'settings.previewLoading', 'settings.previewUnavailable', 'settings.previewTruncated', 'settings.previewNoSession',
   'settings.copyAll', 'settings.switchOffHint', 'settings.degradedHint',
+  // v1.4：预设选择器与它那一块的文案。
+  'settings.previewChars', 'settings.previewSections',
+  'settings.presetLabel', 'settings.presetHint', 'settings.presetBuiltin', 'settings.presetBroken',
+  'settings.presetCurrent', 'settings.presetLoading', 'settings.presetUnavailable',
+  'settings.presetAssumedModel', 'settings.presetNone',
+  // reason → 人话（宿主 index.js 承诺的机器码全集）+ 一个未知兜底。
+  // `list-failed` 是宿主在 `presets.list()` 抛错时给的 code（index.js:642），
+  // 必须一起映射 —— 漏了它用户会看到"未知原因（list-failed）"。
+  'settings.reason.no-preset-service', 'settings.reason.list-failed', 'settings.reason.unknown-preset',
+  'settings.reason.no-scope', 'settings.reason.needs-model', 'settings.reason.assemble-failed',
+  'settings.reason.other',
 ]
 for (const key of requiredKeys) {
   assert.equal(typeof zhDict[key], 'string', 'zh 缺文案：' + key)

@@ -1,6 +1,6 @@
 {
   "name": "@zws/dsh-overclock-mode",
-  "version": "1.3.0",
+  "version": "1.4.0",
   "private": true,
   "description": "Per-session Overclock mode for DeepSeek Harness: an animated day/night switch that appends an unlimited-budget instruction to that one session's system prompt, plus a settings page for custom injection text and a read-only system-prompt preview.",
   "type": "module",

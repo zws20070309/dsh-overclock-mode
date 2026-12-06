@@ -113,6 +113,25 @@ window.__ModuleLoader__.load({
         'settings.previewLoading': '正在装配预览…',
         'settings.previewUnavailable': '预览不可用：{reason}',
         'settings.previewTruncated': '共 {total} 字符，已截断',
+        'settings.previewChars': '{total} 字符',
+        'settings.previewSections': '段落：{names}',
+        'settings.presetLabel': 'Agent 预设',
+        'settings.presetHint': '选哪个预设，就显示那个预设会注入的系统提示词。列表每次打开本页都重新读取。',
+        'settings.presetBuiltin': '（内置）',
+        'settings.presetBroken': '（不可用）',
+        'settings.presetCurrent': '· 当前会话',
+        'settings.presetLoading': '正在装配该预设的提示词…',
+        'settings.presetUnavailable': '这个预设暂时看不了：{reason}',
+        'settings.presetAssumedModel': '当前没有可用的会话模型，装配时用了一个占位模型，{{model}} 这类变量可能与你实际会话不同。',
+        'settings.presetNone': '没有可选的预设',
+        'settings.reason.no-preset-service': '本机没有 Agent 预设服务',
+        'settings.reason.list-failed': '读取预设列表失败（有预设还在加载或已损坏）',
+        'settings.reason.unknown-preset': '这个预设已经不存在（可能刚被删除）',
+        'settings.reason.no-scope': '这个预设装不起来，拿不到它的作用域',
+        'settings.reason.needs-model': '需要一个可用的会话模型才能装配',
+        'settings.reason.assemble-failed': '装配失败',
+        'settings.reason.no-session': '还没有任何跑过模型的会话',
+        'settings.reason.other': '未知原因（{reason}）',
         'settings.copyAll': '复制全部',
         'settings.switchOffHint': '本会话开关：关 → 实际不注入',
         'settings.degradedHint': '自定义为空且模式是「仅我的自定义」，宿主已退化为注入出厂超频文本',
@@ -153,6 +172,25 @@ window.__ModuleLoader__.load({
         'settings.previewLoading': 'Assembling preview…',
         'settings.previewUnavailable': 'Preview unavailable: {reason}',
         'settings.previewTruncated': '{total} characters total, truncated',
+        'settings.previewChars': '{total} characters',
+        'settings.previewSections': 'Sections: {names}',
+        'settings.presetLabel': 'Agent preset',
+        'settings.presetHint': 'Pick a preset to see the system prompt that preset injects. The list is re-read every time this page opens.',
+        'settings.presetBuiltin': ' (built-in)',
+        'settings.presetBroken': ' (unavailable)',
+        'settings.presetCurrent': ' · current session',
+        'settings.presetLoading': 'Assembling this preset\'s prompt…',
+        'settings.presetUnavailable': 'This preset cannot be shown right now: {reason}',
+        'settings.presetAssumedModel': 'No session model was available, so a placeholder model was used for assembly; variables such as {{model}} may differ from your real session.',
+        'settings.presetNone': 'No preset available',
+        'settings.reason.no-preset-service': 'this machine has no Agent preset service',
+        'settings.reason.list-failed': 'could not read the preset list (some preset is still loading or is broken)',
+        'settings.reason.unknown-preset': 'this preset no longer exists (it may have just been deleted)',
+        'settings.reason.no-scope': 'this preset cannot be mounted, so its scope is unavailable',
+        'settings.reason.needs-model': 'assembly needs a usable session model',
+        'settings.reason.assemble-failed': 'assembly failed',
+        'settings.reason.no-session': 'no session has run a model yet',
+        'settings.reason.other': 'unknown reason ({reason})',
         'settings.copyAll': 'Copy all',
         'settings.switchOffHint': 'This session switch: off → nothing is actually injected',
         'settings.degradedHint': 'Custom text is empty while the mode is custom-only, so the host degraded to the built-in overclock text',
@@ -183,9 +221,16 @@ window.__ModuleLoader__.load({
       if (value === null || typeof value !== 'object' || Array.isArray(value)) throw new Error('expected an injection object')
       return value
     })
+    /** `getPresetPreview` 的入参：预设 id 必须是非空字符串。 */
+    const presetIdCodec = codec('PresetId', (value) => {
+      if (typeof value !== 'string' || value.length === 0) throw new Error('expected a non-empty preset id')
+      return value
+    })
     /** 注入配置与预览的返回形状（宿主逐字段定），浏览器只当不透明值。 */
     const injectionResultCodec = codec('InjectionState')
     const previewResultCodec = codec('PromptPreview')
+    const catalogResultCodec = codec('PresetCatalog')
+    const presetPreviewCodec = codec('PresetPreview')
 
     const CONTRIBUTION = {
       package: PACKAGE,
@@ -249,6 +294,26 @@ window.__ModuleLoader__.load({
           invocation: { kind: 'direct' },
           parameters: [],
           result: previewResultCodec,
+        },
+        // ── v1.4：按 Agent 预设看系统提示词 ─────────────────────────────
+        // 同样必须逐条 strict 且 name===wire：任一条不对，$mount 整体 reject。
+        {
+          id: PACKAGE + '#overclock/getPresetCatalog',
+          service: 'overclock',
+          namespace: 'overclock',
+          method: 'getPresetCatalog',
+          invocation: { kind: 'direct' },
+          parameters: [],
+          result: catalogResultCodec,
+        },
+        {
+          id: PACKAGE + '#overclock/getPresetPreview',
+          service: 'overclock',
+          namespace: 'overclock',
+          method: 'getPresetPreview',
+          invocation: { kind: 'direct' },
+          parameters: [{ name: 'presetId', wire: 'presetId', source: 'json', codec: presetIdCodec }],
+          result: presetPreviewCodec,
         },
       ],
     }
@@ -509,16 +574,48 @@ background:var(--dsw-alias-bg-layer-1,transparent);
 color:var(--dsw-alias-label-secondary,#6b7280);
 font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12px;line-height:1.55;
 white-space:pre-wrap;word-break:break-word}
-/* 两栏预览：窄窗自动落成一栏，长文本留在自己的滚动区里，不把面板撑横。 */
-.dsh-oc-set-cols{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin:0 0 8px}
-.dsh-oc-set-col{min-width:0}
-.dsh-oc-set-col-title{margin:0 0 6px;font-size:12px;font-weight:600;
+/* 预览块：单列纵向堆叠，每块自己带标题与滚动区。
+   为什么不是左右两栏：设置面板固定 800px 宽，扣掉 188px 导航与两侧内边距后，
+   内容列只有约 540px；再对半分给两栏，每栏只剩约 265px，中文两三个词就断行、
+   英文长句被切成一条条碎片，读起来比堆叠差很多。堆叠后每一块都是完整行宽。 */
+.dsh-oc-set-block{margin:0 0 14px}
+.dsh-oc-set-block:last-child{margin-bottom:0}
+/* 会话标识行（「会话 xxxx（live）」+ 刷新按钮）与紧跟其后的预览块之间必须留出间距。
+   实测过没有它会怎样：块的上边距是 0，行的下边距也是 0，于是「本插件注入」这个标题
+   直接被压在会话行下面（量到的间距 = 0.0px）。只在"行后面紧跟一块"时生效，
+   其它卡片里的行是最后一个子节点，不受影响。 */
+.dsh-oc-set-row + .dsh-oc-set-block{margin-top:12px}
+.dsh-oc-set-block-head{display:flex;flex-wrap:wrap;align-items:baseline;gap:4px 8px;margin:0 0 6px}
+.dsh-oc-set-block-title{margin:0;font-size:12px;font-weight:600;
 color:var(--dsw-alias-label-secondary,#6b7280)}
+/* 字数元信息推到行尾：标题贴左、字数贴右，两块标题行因此左边缘对齐、右边缘也对齐。
+   窄窗（<768px）会换行，此时 margin-left:auto 不再起作用，靠 gap 分隔，仍然可读。 */
+.dsh-oc-set-block-meta{margin:0 0 0 auto;font-size:11px;color:var(--dsw-alias-label-tertiary,#8a8f98)}
+/* 一块标题行里有两个元信息时（预设名 + 字数），只有第一个吃 auto，
+   第二个紧贴它 8px —— 否则两个都 auto，预设名会被推到行中间，看起来像错位。 */
+.dsh-oc-set-block-meta + .dsh-oc-set-block-meta{margin-left:8px}
+/* Agent 预设选择器。
+   用原生 <select>，不自造下拉：原生控件在各平台/各主题下由 UA 绘制，字号与配色跟着
+   token 走，不会出现"自绘下拉的浮层和官方模态层不是一个视觉体系"那种脱节感。
+   宽度占满一行（它决定下面显示什么，视觉权重高于两块只读预览），但与卡片内的
+   其它控件共用左右边缘 —— 不加额外左右 margin，否则会比标题行和 <pre> 缩进一截。 */
+.dsh-oc-set-preset{box-sizing:border-box;display:block;width:100%;height:30px;padding:0 8px;
+ border-radius:var(--dsw-radius-sm,8px);
+ border:.5px solid var(--dsw-alias-border-l2,rgba(128,128,128,.36));
+ background:var(--dsw-alias-bg-layer-1,transparent);
+ color:var(--dsw-alias-label-primary,inherit);
+ font-family:var(--dsw-font-family,inherit);font-size:13px;line-height:1.4;cursor:pointer}
+.dsh-oc-set-preset:focus-visible{outline:2px solid var(--dsw-alias-brand-primary,#2563eb);outline-offset:1px}
+.dsh-oc-set-preset:disabled{opacity:.6;cursor:default}
+/* 选项列表由系统绘制，只能给颜色；暗色主题下靠 inherit 吃到模态层的当前色。 */
+.dsh-oc-set-preset option{background:var(--dsw-alias-bg-layer-1,transparent);
+ color:var(--dsw-alias-label-primary,inherit)}
 .dsh-oc-set-note{margin:6px 0 0;font-size:12px;color:var(--dsw-alias-label-tertiary,#8a8f98)}
 @media (max-width:767px){
 .dsh-oc-set{max-width:none}
-.dsh-oc-set-cols{grid-template-columns:1fr}
 .dsh-oc-set-pre{max-height:220px;overflow:auto;white-space:pre-wrap}
+/* 窄窗下原生 <select> 本来就吃满父宽，这里只是把最小高度抬高到可点按的 34px。 */
+.dsh-oc-set-preset{width:100%;min-height:34px}
 }
 `
 
@@ -858,6 +955,140 @@ color:var(--dsw-alias-label-secondary,#6b7280)}
       }
     }
 
+    /**
+     * 把 `getPresetCatalog()` 的返回值收敛成渲染需要的形状。
+     *
+     * 与 `previewView` 同样的理由：catalog 也是跨进程来的，宿主刚改过（另一个队员同时在写），
+     * 畸形值（null / 数组 / 缺 presets / preset 缺 id / preset 是字符串）直接访问字段就抛
+     * TypeError，而设置页没有错误边界 —— 一抛整页白屏。这里按"缺什么就当没有"处理，
+     * 坏掉的预设项直接丢掉（不画一个点不动的空选项）。
+     *
+     * @param catalog `getPresetCatalog` 的 value，可能是任何形状。
+     * @returns `{available, reason, presets, defaultId, sessionPresetId}`。
+     */
+    function catalogView(catalog) {
+      const empty = { available: false, reason: '', presets: [], defaultId: null, sessionPresetId: null }
+      if (catalog === null || typeof catalog !== 'object' || Array.isArray(catalog)) return empty
+
+      const presets = []
+      const rows = Array.isArray(catalog.presets) ? catalog.presets : []
+      for (const row of rows) {
+        if (row === null || typeof row !== 'object' || Array.isArray(row)) continue
+        // 没有 id 的选项点了也发不出去请求 → 直接不给它上屏。
+        if (typeof row.id !== 'string' || row.id.length === 0) continue
+        presets.push({
+          id: row.id,
+          name: typeof row.name === 'string' && row.name.length > 0 ? row.name : null,
+          broken: typeof row.broken === 'string' && row.broken.length > 0 ? row.broken : null,
+          builtin: row.builtin === true,
+        })
+      }
+
+      const str = (value) => (typeof value === 'string' && value.length > 0 ? value : null)
+      return {
+        available: catalog.available !== false,
+        reason: str(catalog.reason) ?? '',
+        presets,
+        defaultId: str(catalog.defaultId),
+        sessionPresetId: str(catalog.sessionPresetId),
+      }
+    }
+
+    /**
+     * 初始选中项：当前会话在用的 → 默认预设 → 第一个。三档都要跳过 `broken`（装不起来的装了也没意义）。
+     *
+     * @returns 选中的 preset id，或 `null`（一个可选预设都没有）。
+     */
+    function pickPresetId(view) {
+      const usable = view.presets.filter((preset) => preset.broken === null)
+      const ids = new Set(usable.map((preset) => preset.id))
+      if (view.sessionPresetId !== null && ids.has(view.sessionPresetId)) return view.sessionPresetId
+      if (view.defaultId !== null && ids.has(view.defaultId)) return view.defaultId
+      return usable.length > 0 ? usable[0].id : null
+    }
+
+    /** 选项文本：`name ?? id`，内置加后缀，broken 标注不可用，当前会话再加一条。 */
+    function presetOptionLabel(preset, t, catalog) {
+      const base = preset.name === null ? preset.id : preset.name
+      const parts = [base]
+      if (preset.builtin) parts.push(t('settings.presetBuiltin'))
+      if (preset.broken !== null) parts.push(t('settings.presetBroken'))
+      if (preset.id === catalog.sessionPresetId) parts.push(t('settings.presetCurrent'))
+      return parts.join('')
+    }
+
+    /**
+     * 把 `getPresetPreview()` 的返回值收敛成渲染需要的形状。
+     *
+     * `dsh` 那块现在整块换成了预设预览的内容（`getPromptPreview` 的 `dsh` 不再渲染：
+     * 它描述"最近一次真实装配"，与"这个预设会注入什么"是两个不同问题，
+     * 后者才是用户在这里要看的）。这里同样守住畸形值。
+     *
+     * @param preview `getPresetPreview` 的 value，可能是任何形状。
+     * @returns 渲染需要的派生值。
+     */
+    function presetView(preview) {
+      const empty = {
+        available: false,
+        presetId: '',
+        reason: '',
+        text: '',
+        shown: { text: '', total: 0, truncated: false },
+        total: 0,
+        truncated: false,
+        sections: [],
+        modelAssumed: false,
+      }
+      if (preview === null || typeof preview !== 'object' || Array.isArray(preview)) return empty
+
+      const available = preview.available === true
+      const dshRaw = preview.dsh
+      const hasDsh = dshRaw !== null && typeof dshRaw === 'object' && !Array.isArray(dshRaw)
+      const text = available && hasDsh ? String(dshRaw.text ?? '') : ''
+      const shown = truncate(text)
+      // 与 previewView 同口径：宿主把自己截到传输上限了，所以"共 N 字符"要读宿主报告的 total。
+      const total = available && hasDsh && Number.isFinite(dshRaw.total) ? dshRaw.total : shown.total
+      const truncated = shown.truncated || (available && hasDsh && dshRaw.truncated === true)
+
+      const sections = []
+      if (available && Array.isArray(preview.sections)) {
+        for (const row of preview.sections) {
+          const name = row !== null && typeof row === 'object' && typeof row.name === 'string' ? row.name : ''
+          if (name.length > 0) sections.push(name)
+        }
+      }
+
+      return {
+        available,
+        presetId: typeof preview.presetId === 'string' ? preview.presetId : '',
+        reason: available ? '' : (typeof preview.reason === 'string' ? preview.reason : 'other'),
+        text,
+        shown,
+        total,
+        truncated,
+        sections,
+        modelAssumed: available && preview.modelAssumed === true,
+      }
+    }
+
+    /**
+     * reason → 人话。
+     *
+     * 宿主给的 reason 是稳定的机器码（`no-preset-service` / `unknown-preset` / `no-scope` /
+     * `needs-model` / `assemble-failed`），直接摆给用户看没意义；但也不能把未知 code 吞掉
+     * （不然以后宿主加了新 code，界面上只会显示"未知原因"什么线索都没有）。
+     * 所以：认识的走文案，不认识的原文放进括号里。
+     */
+    function reasonText(t, reason) {
+      const code = typeof reason === 'string' && reason.length > 0 ? reason : ''
+      if (code === '') return fmt(t('settings.reason.other'), { reason: '—' })
+      const key = 'settings.reason.' + code
+      const text = t(key)
+      // locale 缺键时会回退成 key 本身（或 undefined，看注入的 t 实现），两种都要认。
+      if (typeof text === 'string' && text !== key) return text
+      return fmt(t('settings.reason.other'), { reason: code })
+    }
+
     function renderSettings(view) {
       const { t, state } = view
       const custom = state.custom
@@ -865,11 +1096,17 @@ color:var(--dsw-alias-label-secondary,#6b7280)}
       const preview = state.preview
       const pv = previewView(preview)
       const previewPluginShown = pv.pluginShown
-      const dshShown = pv.dshShown
-      const dshAvailable = pv.dshAvailable
-      const dshTotal = pv.dshTotal
-      const dshTruncated = pv.dshTruncated
+      const catalog = catalogView(state.catalog)
+      const pset = presetView(state.preset)
+      const presetId = typeof state.presetId === 'string' ? state.presetId : ''
+      const presetPhase = typeof state.presetPhase === 'string' ? state.presetPhase : 'loading'
       const busy = state.phase !== '' || !state.loaded
+      // 头部那一行：预设显示名 + 字数。计划里的样子是「DSH 自身系统提示词 · ptc · N 字符」。
+      const presetShownName = (() => {
+        if (!pset.available) return ''
+        const row = catalog.presets.find((item) => item.id === pset.presetId)
+        return row === undefined || row.name === null ? pset.presetId : row.name
+      })()
 
       return h(
         'div',
@@ -974,11 +1211,47 @@ color:var(--dsw-alias-label-secondary,#6b7280)}
           ),
         ),
 
-        // ── 预览：两栏 + 会话标识 + 刷新 ──
+        // ── 提示词预览：预设选择器在最上面（它决定下面显示什么）+ 单列堆叠 ──
         h(
           'section',
           { className: 'dsh-oc-set-card' },
           h('h4', { className: 'dsh-oc-set-h4' }, t('settings.previewTitle')),
+
+          // ① 预设选择器。放在最上面是信息层次的要求：它决定下面那块显示哪个预设的提示词，
+          // 摆到两栏下面会让人先读到内容、再发现有选择器。
+          h(
+            'div',
+            { className: 'dsh-oc-set-block' },
+            h('label', { className: 'dsh-oc-set-label', htmlFor: 'dsh-oc-set-preset' }, t('settings.presetLabel')),
+            catalog.presets.length === 0
+              // 没选项时不给一个空 select（点了什么都没有），直接说明情况。
+              ? h('p', { className: 'dsh-oc-set-note' },
+                  catalog.available === false && catalog.reason !== ''
+                    ? reasonText(t, catalog.reason)
+                    : t('settings.presetNone'))
+              : h(
+                  'select',
+                  {
+                    id: 'dsh-oc-set-preset',
+                    className: 'dsh-oc-set-preset',
+                    value: presetId,
+                    disabled: presetPhase === 'loading',
+                    onChange: (event) => view.onPreset(event.target.value),
+                  },
+                  catalog.presets.map((preset) => h(
+                    'option',
+                    {
+                      key: preset.id,
+                      value: preset.id,
+                      // broken 的预设装不起来，装了也只会报错 → 置灰不可选。
+                      disabled: preset.broken !== null,
+                    },
+                    presetOptionLabel(preset, t, catalog),
+                  )),
+                ),
+            h('p', { className: 'dsh-oc-set-hint' }, t('settings.presetHint')),
+          ),
+
           h(
             'div',
             { className: 'dsh-oc-set-row' },
@@ -997,10 +1270,12 @@ color:var(--dsw-alias-label-secondary,#6b7280)}
               {
                 type: 'button',
                 className: 'dsh-oc-set-btn',
-                disabled: state.previewPhase === 'loading',
+                disabled: state.previewPhase === 'loading' || presetPhase === 'loading',
                 onClick: view.onRefresh,
               },
-              state.previewPhase === 'loading' ? t('settings.previewLoading') : t('settings.previewRefresh'),
+              state.previewPhase === 'loading' || presetPhase === 'loading'
+                ? t('settings.previewLoading')
+                : t('settings.previewRefresh'),
             ),
           ),
           state.previewPhase === 'error'
@@ -1013,60 +1288,103 @@ color:var(--dsw-alias-label-secondary,#6b7280)}
             : null,
           // 开关关着也照样显示"将注入什么" —— 预览回答的是"配了什么"，
           // 实际是否进提示词是 enabled && text !== ''，另起一行说明。
+          // ⚠️ 这块**不能**再套一层 wrapper div：`.dsh-oc-set-block:last-child{margin-bottom:0}`
+          // 会把 wrapper 里的最后一块的 14px 下边距抹掉，实测两块预览之间的间距变成 0.0px，
+          // "本插件注入"和"DSH 自身"贴在一起。直接作为卡片的子节点，间距规则才按预期生效。
           preview === null
             ? null
             : h(
                 'div',
-                { className: 'dsh-oc-set-cols' },
+                { className: 'dsh-oc-set-block' },
                 h(
                   'div',
-                  { className: 'dsh-oc-set-col' },
-                  h('p', { className: 'dsh-oc-set-col-title' }, t('settings.previewPlugin')),
-                  h('pre', { className: 'dsh-oc-set-pre' }, previewPluginShown.text),
-                  pv.pluginTruncated
-                    ? h('p', { className: 'dsh-oc-set-note' },
-                        fmt(t('settings.previewTruncated'), { total: pv.pluginTotal }))
-                    : null,
-                  pv.enabled ? null : h('p', { className: 'dsh-oc-set-note' }, t('settings.switchOffHint')),
-                  // 「复制全部」按栏各给一个：之前整页只有一个、且永远复制左栏，
-                  // 右栏被截断时点它会拿到左栏那几十个字符（复核实测的语义错位）。
-                  pv.pluginTruncated
-                    ? h(
-                        'button',
-                        {
-                          type: 'button',
-                          className: 'dsh-oc-set-btn dsh-oc-set-btn-quiet',
-                          onClick: view.onCopyPlugin,
-                        },
-                        state.copied === 'plugin' ? t('settings.copied') : t('settings.copyAll'),
-                      )
-                    : null,
+                  { className: 'dsh-oc-set-block-head' },
+                  h('p', { className: 'dsh-oc-set-block-title' }, t('settings.previewPlugin')),
+                  h('p', { className: 'dsh-oc-set-block-meta' },
+                    fmt(t('settings.previewChars'), { total: pv.pluginTotal })),
                 ),
-                h(
-                  'div',
-                  { className: 'dsh-oc-set-col' },
-                  h('p', { className: 'dsh-oc-set-col-title' }, t('settings.previewDsh')),
-                  dshAvailable
-                    ? h('pre', { className: 'dsh-oc-set-pre' }, dshShown.text)
-                    : h('p', { className: 'dsh-oc-set-note' },
-                        fmt(t('settings.previewUnavailable'), { reason: pv.dshReason })),
-                  dshTruncated
-                    ? h('p', { className: 'dsh-oc-set-note' },
-                        fmt(t('settings.previewTruncated'), { total: dshTotal }))
-                    : null,
-                  dshTruncated
-                    ? h(
-                        'button',
-                        {
-                          type: 'button',
-                          className: 'dsh-oc-set-btn dsh-oc-set-btn-quiet',
-                          onClick: view.onCopyDsh,
-                        },
-                        state.copied === 'dsh' ? t('settings.copied') : t('settings.copyAll'),
-                      )
-                    : null,
-                ),
+                h('pre', { className: 'dsh-oc-set-pre' }, previewPluginShown.text),
+                pv.pluginTruncated
+                  ? h('p', { className: 'dsh-oc-set-note' },
+                      fmt(t('settings.previewTruncated'), { total: pv.pluginTotal }))
+                  : null,
+                pv.enabled ? null : h('p', { className: 'dsh-oc-set-note' }, t('settings.switchOffHint')),
+                // 「复制全部」只在自己这块被截断时出现，点的也是自己这块的全文。
+                pv.pluginTruncated
+                  ? h(
+                      'button',
+                      {
+                        type: 'button',
+                        className: 'dsh-oc-set-btn dsh-oc-set-btn-quiet',
+                        onClick: view.onCopyPlugin,
+                      },
+                      state.copied === 'plugin' ? t('settings.copied') : t('settings.copyAll'),
+                    )
+                  : null,
               ),
+
+          // ② DSH 自身系统提示词：内容来自 getPresetPreview(presetId)。
+          //    与「本插件注入」分开一个块，是因为本插件那块跟会话/预设都无关，
+          //    而这块随上面选中的预设变化 —— 混在一块会让人以为选预设改的是本插件的注入。
+          h(
+            'div',
+            { className: 'dsh-oc-set-block' },
+            h(
+              'div',
+              { className: 'dsh-oc-set-block-head' },
+              h('p', { className: 'dsh-oc-set-block-title' }, t('settings.previewDsh')),
+              pset.available && presetShownName !== ''
+                ? h('p', { className: 'dsh-oc-set-block-meta' }, presetShownName)
+                : null,
+              pset.available
+                ? h('p', { className: 'dsh-oc-set-block-meta' },
+                    fmt(t('settings.previewChars'), { total: pset.total }))
+                : null,
+            ),
+            // 切预设可能要现场 assemble（预设段落多时要几十上百毫秒），必须有 loading 态，
+            // 否则 select 已经跳了、下面还是上一个预设的文字，看起来像选错了。
+            presetPhase === 'loading'
+              ? h('p', { className: 'dsh-oc-set-status' }, t('settings.presetLoading'))
+              : null,
+            presetPhase === 'error'
+              ? h('p', { className: 'dsh-oc-set-status', 'data-tone': 'error' },
+                  fmt(t('settings.presetUnavailable'), {
+                    reason: typeof state.presetError === 'string' && state.presetError !== ''
+                      ? state.presetError
+                      : reasonText(t, 'assemble-failed'),
+                  }))
+              : null,
+            // loading 期间保留上一份内容（不闪白），所以只在 idle 且不可用时才说原因。
+            presetPhase !== 'loading' && !pset.available
+              ? h('p', { className: 'dsh-oc-set-note' },
+                  fmt(t('settings.presetUnavailable'), { reason: reasonText(t, pset.reason) }))
+              : null,
+            pset.available ? h('pre', { className: 'dsh-oc-set-pre' }, pset.shown.text) : null,
+            pset.truncated
+              ? h('p', { className: 'dsh-oc-set-note' },
+                  fmt(t('settings.previewTruncated'), { total: pset.total }))
+              : null,
+            pset.truncated
+              ? h(
+                  'button',
+                  {
+                    type: 'button',
+                    className: 'dsh-oc-set-btn dsh-oc-set-btn-quiet',
+                    onClick: view.onCopyPreset,
+                  },
+                  state.copied === 'preset' ? t('settings.copied') : t('settings.copyAll'),
+                )
+              : null,
+            // 段落结构：只列名字，不做折叠（这里不值得一套展开状态机）。
+            pset.sections.length === 0
+              ? null
+              : h('p', { className: 'dsh-oc-set-note' },
+                  fmt(t('settings.previewSections'), { names: pset.sections.join(' · ') })),
+            // 装配时没拿到真实会话模型 → 明确说清楚，别让人以为变量值和实际会话一致。
+            pset.modelAssumed
+              ? h('p', { className: 'dsh-oc-set-note' }, t('settings.presetAssumedModel'))
+              : null,
+          ),
         ),
       )
     }
@@ -1098,7 +1416,18 @@ color:var(--dsw-alias-label-secondary,#6b7280)}
       /** 'loading' | 'idle' | 'error' —— 挂载即取预览，所以初值就是 loading。 */
       const [previewPhase, setPreviewPhase] = React.useState('loading')
       const [previewError, setPreviewError] = React.useState('')
+      /** `getPresetCatalog()` 的原值；形状收敛交给 catalogView。只在挂载/刷新时写，不缓存到模块级。 */
+      const [catalog, setCatalog] = React.useState(null)
+      /** 当前选中的预设 id。空串 = 还没选出结果（catalog 未到或一个可用预设都没有）。 */
+      const [presetId, setPresetId] = React.useState('')
+      /** `getPresetPreview()` 的原值。 */
+      const [preset, setPreset] = React.useState(null)
+      /** 'loading' | 'idle' | 'error' */
+      const [presetPhase, setPresetPhase] = React.useState('loading')
+      const [presetError, setPresetError] = React.useState('')
       const seq = React.useRef(0)
+      /** 预设预览的独立序号：切换预设与刷新预览会并发，各自丢过期响应。 */
+      const presetSeq = React.useRef(0)
 
       const call = (name, args) => {
         if (api === null) return Promise.reject(new Error('the overclock Remote namespace is not mounted'))
@@ -1108,6 +1437,70 @@ color:var(--dsw-alias-label-secondary,#6b7280)}
           return Promise.reject(error)
         }
       }
+
+      /**
+       * 拉某个预设的提示词。
+       *
+       * 单独一个函数而不是内联在 onChange 里：catalog 到达后要自动拉初始预设，
+       * 「刷新预览」也要重拉当前预设 —— 三处共用同一段（含丢过期响应与 loading 态）。
+       */
+      const loadPreset = React.useCallback((id) => {
+        const ticket = ++presetSeq.current
+        setPresetPhase('loading')
+        setPresetError('')
+        if (id === '') {
+          setPreset(null)
+          setPresetPhase('idle')
+          return
+        }
+        call('getPresetPreview', [id])
+          .then((remote) => {
+            if (ticket !== presetSeq.current) return
+            setPreset(unwrap(remote))
+            setPresetPhase('idle')
+          })
+          .catch((error) => {
+            if (ticket !== presetSeq.current) return
+            // 保留上一份内容，只把错误摆出来 —— 一块空白比一份旧内容更让人迷惑。
+            setPresetPhase('error')
+            setPresetError(error && error.message ? error.message : String(error))
+          })
+      }, [api])
+
+      /**
+       * 拉预设目录，并决定选中项。
+       *
+       * 必须**每次挂载都拉**（不缓存到模块级）：设置页 `only: active`，切走即卸载，
+       * 所以"每次打开都拉一次"天然满足"新建/删除预设后能立刻看到"。
+       *
+       * @param preferred 用户期望保留的选中项（刷新时传当前值）；拿不到就按 catalog 自己选。
+       */
+      const loadCatalog = React.useCallback((preferred) => {
+        call('getPresetCatalog', [])
+          .then((remote) => {
+            const value = unwrap(remote)
+            const view = catalogView(value)
+            setCatalog(value)
+            const ids = new Set(view.presets.filter((item) => item.broken === null).map((item) => item.id))
+            // 刷新时保留用户的选择；那个预设刚被删掉（不在列表里）就重新挑一个。
+            const next = typeof preferred === 'string' && ids.has(preferred)
+              ? preferred
+              : (pickPresetId(view) ?? '')
+            setPresetId(next)
+            return next
+          })
+          .then((next) => {
+            // 只在这里触发一次拉取：catalog 到手之后才知道该选哪个。
+            loadPreset(typeof next === 'string' ? next : '')
+          })
+          .catch((error) => {
+            // catalog 拿不到也没关系：本插件注入那块与会话预览照常显示，只是没有选择器。
+            setCatalog(null)
+            setPresetId('')
+            setPresetPhase('error')
+            setPresetError(error && error.message ? error.message : String(error))
+          })
+      }, [api, loadPreset])
 
       const refreshPreview = React.useCallback(() => {
         const ticket = ++seq.current
@@ -1142,7 +1535,22 @@ color:var(--dsw-alias-label-secondary,#6b7280)}
             setStatus(fmt(t('settings.loadFailed'), { message: error && error.message ? error.message : String(error) }))
           })
         refreshPreview()
-      }, [api, refreshPreview])
+        loadCatalog()
+      }, [api, refreshPreview, loadCatalog])
+
+      /** 切换预设：立刻为新的 id 发一次 getPresetPreview，带 loading 态。 */
+      const onPreset = (next) => {
+        if (typeof next !== 'string' || next === '' || next === presetId) return
+        setPresetId(next)
+        setCopied('')
+        loadPreset(next)
+      }
+
+      /** 「刷新预览」= 目录 + 本插件注入 + 当前预设 三件一起重拉（预设可能刚被改过）。 */
+      const onRefresh = () => {
+        refreshPreview()
+        loadCatalog(presetId)
+      }
 
       const onCustom = (next) => {
         setCustom(next)
@@ -1215,9 +1623,14 @@ color:var(--dsw-alias-label-secondary,#6b7280)}
         copyText(previewView(preview).pluginText, 'plugin')
       }
 
-      /** 复制右栏（DSH 自身提示词）的全文。 */
-      const onCopyDsh = () => {
-        copyText(previewView(preview).dshText, 'dsh')
+      /**
+       * 复制「DSH 自身系统提示词」的全文。
+       *
+       * 这块的内容现在来自 `getPresetPreview`（跟着选中的预设走），
+       * 所以复制的是 `presetView(preset).shown.text` 对应的原始全文，不是截断值。
+       */
+      const onCopyPreset = () => {
+        copyText(presetView(preset).text, 'preset')
       }
 
       return renderSettings({
@@ -1236,6 +1649,11 @@ color:var(--dsw-alias-label-secondary,#6b7280)}
           preview,
           previewPhase,
           previewError,
+          catalog,
+          preset,
+          presetId,
+          presetPhase,
+          presetError,
         },
         onCustom,
         onMode,
@@ -1243,8 +1661,9 @@ color:var(--dsw-alias-label-secondary,#6b7280)}
         onReset,
         onCopyToCustom,
         onCopyPlugin,
-        onCopyDsh,
-        onRefresh: refreshPreview,
+        onCopyPreset,
+        onPreset,
+        onRefresh,
       })
     }
 
@@ -1311,7 +1730,20 @@ color:var(--dsw-alias-label-secondary,#6b7280)}
     // 定义成**不可枚举**：宿主的插件加载器只会看到 inject / apply 两个键，
     // 不会因为多出来的键做任何判断。
     Object.defineProperty(exports, '__internals', {
-      value: { MAX_CHARS, truncate, isModeDisabled, renderSettings, MODES, SET_CSS },
+      value: {
+        MAX_CHARS,
+        truncate,
+        isModeDisabled,
+        renderSettings,
+        MODES,
+        SET_CSS,
+        // v1.4：预览的形状收敛与预设选择逻辑是纯函数，直接给测试断言（含畸形输入）。
+        previewView,
+        catalogView,
+        presetView,
+        pickPresetId,
+        reasonText,
+      },
       enumerable: false,
     })
     exports.apply = apply
