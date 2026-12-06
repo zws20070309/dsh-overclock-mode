@@ -54,6 +54,8 @@ window.__ModuleLoader__.load({
     const PACKAGE = '@zws/dsh-overclock-mode'
     const NS = 'overclock'
     const SLOT = 'conversation.input.left'
+    /** 设置页在 settings.section 里的 id。不得与 general/models/plugins/account/agent-presets 撞。 */
+    const SECTION_ID = 'overclock'
     const ENTRY_ID = 'overclock-toggle'
     const BUTTON_ID = 'dsh-overclock-toggle'
 
@@ -72,26 +74,88 @@ window.__ModuleLoader__.load({
     /** 白昼的云。云全部落在轨道左半边 —— 圆盘滑到右端（太阳升起）后露出来的正是那片天。 */
     const CLOUD_COUNT = 3
 
+    // tooltip 只说"追加/不追加配置好的注入文本"，不再写死具体内容：
+    // 默认模式已改成用户自定义，"本会话会追加 We are DeepSeek… 那段英文指令"会撒谎。
     const DICTIONARY = {
       zh: {
         label: '超频模式',
-        tipOff: '超频模式已关闭。点击开启：本会话的系统提示词会追加一段英文指令（We are DeepSeek… 用量无限、正在极限测试、不要吝惜 token）',
+        tipOff: '超频模式已关闭（本会话）。点击开启：本会话的系统提示词会追加一段注入文本，内容按设置页里的配置',
         tipOn: '超频模式已开启（本会话）。点击关闭',
         tipInheritedOn: '本会话继承上级会话的超频模式，当前开启。点击可在本会话单独关闭',
-        tipInheritedOff: '本会话继承上级会话的超频模式，当前关闭。点击可在本会话单独开启',
+        tipInheritedOff: '本会话继承上级会话的超频模式，当前关闭。点击可在本会话单独开启，注入内容按设置页里的配置',
         tipNoSession: '请先进入一个会话',
         loading: '正在读取超频模式状态…',
         error: '读取超频模式状态失败，点击重试',
+
+        'settings.nav': '超频模式',
+        'settings.modeTitle': '注入模式',
+        'settings.modeCustom': '仅我的自定义',
+        'settings.modeOverclock': '仅超频文本',
+        'settings.modeBoth': '两者都注入',
+        'settings.customLabel': '我的自定义提示词',
+        'settings.customHint': '全局一份，保存在本机；点「保存」后才会用于之后装配的系统提示词。',
+        'settings.emptyCustomDisabled': '先写内容，或选其它模式',
+        'settings.save': '保存',
+        'settings.saving': '保存中…',
+        'settings.saved': '已保存',
+        'settings.saveFailed': '保存失败：{message}',
+        'settings.loadFailed': '读取注入配置失败：{message}',
+        'settings.reset': '恢复默认',
+        'settings.copyToCustom': '复制到自定义框',
+        'settings.copied': '已复制',
+        'settings.factoryTitle': '出厂超频文本（只读）',
+        'settings.previewTitle': '预览',
+        'settings.previewSession': '会话 {id}（{source}）',
+        'settings.previewNoSession': '还没有任何跑过模型的会话',
+        'settings.previewPlugin': '本插件注入',
+        'settings.previewDsh': 'DSH 自身系统提示词',
+        'settings.previewRefresh': '刷新预览',
+        'settings.previewLoading': '正在装配预览…',
+        'settings.previewUnavailable': '预览不可用：{reason}',
+        'settings.previewTruncated': '共 {total} 字符，已截断',
+        'settings.copyAll': '复制全部',
+        'settings.switchOffHint': '本会话开关：关 → 实际不注入',
+        'settings.degradedHint': '自定义为空且模式是「仅我的自定义」，宿主已退化为注入出厂超频文本',
       },
       en: {
         label: 'Overclock',
-        tipOff: 'Overclock is off for this session. Click to append an unlimited-budget instruction to this session system prompt',
+        tipOff: 'Overclock is off for this session. Click to append the configured injection text to this session system prompt',
         tipOn: 'Overclock is on for this session. Click to turn it off',
         tipInheritedOn: 'Inherited from a parent session; currently on. Click to turn it off for this session only',
-        tipInheritedOff: 'Inherited from a parent session; currently off. Click to turn it on for this session only',
+        tipInheritedOff: 'Inherited from a parent session; currently off. Click to turn it on for this session only, using the text configured in settings',
         tipNoSession: 'Open a session first',
         loading: 'Reading overclock state…',
         error: 'Could not read overclock state; click to retry',
+
+        'settings.nav': 'Overclock',
+        'settings.modeTitle': 'Injection mode',
+        'settings.modeCustom': 'My custom text only',
+        'settings.modeOverclock': 'Built-in overclock text only',
+        'settings.modeBoth': 'Inject both',
+        'settings.customLabel': 'My custom prompt text',
+        'settings.customHint': 'One copy for all sessions, stored locally. It applies to later assemblies only after you click Save.',
+        'settings.emptyCustomDisabled': 'Write something first, or pick another mode',
+        'settings.save': 'Save',
+        'settings.saving': 'Saving…',
+        'settings.saved': 'Saved',
+        'settings.saveFailed': 'Save failed: {message}',
+        'settings.loadFailed': 'Could not read the injection config: {message}',
+        'settings.reset': 'Reset to default',
+        'settings.copyToCustom': 'Copy into custom box',
+        'settings.copied': 'Copied',
+        'settings.factoryTitle': 'Built-in overclock text (read only)',
+        'settings.previewTitle': 'Preview',
+        'settings.previewSession': 'Session {id} ({source})',
+        'settings.previewNoSession': 'No session has run a model yet',
+        'settings.previewPlugin': 'Injected by this plugin',
+        'settings.previewDsh': 'DSH system prompt',
+        'settings.previewRefresh': 'Refresh preview',
+        'settings.previewLoading': 'Assembling preview…',
+        'settings.previewUnavailable': 'Preview unavailable: {reason}',
+        'settings.previewTruncated': '{total} characters total, truncated',
+        'settings.copyAll': 'Copy all',
+        'settings.switchOffHint': 'This session switch: off → nothing is actually injected',
+        'settings.degradedHint': 'Custom text is empty while the mode is custom-only, so the host degraded to the built-in overclock text',
       },
     }
 
@@ -114,6 +178,14 @@ window.__ModuleLoader__.load({
       return value
     })
     const resultCodec = codec('State')
+    /** `setInjection` 的入参：宿主侧自己做形状校验，浏览器侧只透传对象。 */
+    const injectionCodec = codec('Injection', (value) => {
+      if (value === null || typeof value !== 'object' || Array.isArray(value)) throw new Error('expected an injection object')
+      return value
+    })
+    /** 注入配置与预览的返回形状（宿主逐字段定），浏览器只当不透明值。 */
+    const injectionResultCodec = codec('InjectionState')
+    const previewResultCodec = codec('PromptPreview')
 
     const CONTRIBUTION = {
       package: PACKAGE,
@@ -147,6 +219,36 @@ window.__ModuleLoader__.load({
           invocation: { kind: 'direct' },
           parameters: [{ name: 'sessionId', wire: 'sessionId', source: 'json', codec: sessionIdCodec }],
           result: resultCodec,
+        },
+        // ── v1.3：注入配置（全局一份）与提示词预览 ───────────────────────
+        // 这三条与上面三条同样必须逐条 strict 且 name===wire：任一条不对，
+        // ctx.remote.$mount 会整体 reject，设置页与聊天页开关会一起消失。
+        {
+          id: PACKAGE + '#overclock/getInjection',
+          service: 'overclock',
+          namespace: 'overclock',
+          method: 'getInjection',
+          invocation: { kind: 'direct' },
+          parameters: [],
+          result: injectionResultCodec,
+        },
+        {
+          id: PACKAGE + '#overclock/setInjection',
+          service: 'overclock',
+          namespace: 'overclock',
+          method: 'setInjection',
+          invocation: { kind: 'direct' },
+          parameters: [{ name: 'injection', wire: 'injection', source: 'json', codec: injectionCodec }],
+          result: injectionResultCodec,
+        },
+        {
+          id: PACKAGE + '#overclock/getPromptPreview',
+          service: 'overclock',
+          namespace: 'overclock',
+          method: 'getPromptPreview',
+          invocation: { kind: 'direct' },
+          parameters: [],
+          result: previewResultCodec,
         },
       ],
     }
@@ -343,6 +445,92 @@ transition:none !important;animation:none !important}}
       tag.dataset.plugin = PACKAGE
       tag.dataset.pluginCss = tagId
       tag.textContent = CSS
+      document.head.appendChild(tag)
+    }
+
+    /**
+     * 设置页样式。与开关样式分两张表：
+     *   · 开关在 composer 里，必须 id 作用域 + !important 才活得下来（见上面的说明）；
+     *   · 设置页在 body 的模态层，是另一棵子树，生态（dsh-nature）纯类名未见过主题冲突。
+     * 所以这里一律类名前缀 `.dsh-oc-set-*`，**不加 !important、不升 id 选择器**。
+     *
+     * 颜色只走真实存在的 token（官方 getComputedStyle 扫出来的 --dsw-alias-* 清单）。
+     * 裸写 --border / --surface 这类本应用不存在的变量名会落到 fallback 字面色，
+     * 暗色主题下依然是亮色 —— 这条是官方 ModelsSection.module.css:1-4 的原话。
+     */
+    const SET_CSS = `
+.dsh-oc-set{box-sizing:border-box;max-width:760px;padding:20px 0 40px;
+color:var(--dsw-alias-label-primary,inherit);font-family:var(--dsw-font-family,inherit);
+font-size:13px;line-height:1.6}
+.dsh-oc-set-title{margin:0 0 4px;font-size:15px;font-weight:600}
+.dsh-oc-set-card{box-sizing:border-box;margin:0 0 16px;padding:14px 16px;
+background:var(--dsw-alias-settings-card-fill,transparent);
+border:.5px solid var(--dsw-alias-settings-card-stroke,var(--dsw-alias-border-l2,currentColor));
+border-radius:var(--dsw-radius-xl,20px)}
+.dsh-oc-set-h4{margin:0 0 10px;font-size:13px;font-weight:600;color:var(--dsw-alias-label-primary,inherit)}
+.dsh-oc-set-modes{display:flex;flex-wrap:wrap;gap:14px;margin:0 0 12px}
+.dsh-oc-set-mode{display:inline-flex;align-items:center;gap:6px;cursor:pointer;
+color:var(--dsw-alias-label-primary,inherit)}
+.dsh-oc-set-mode input{accent-color:var(--dsw-alias-brand-primary,#2563eb);cursor:inherit}
+.dsh-oc-set-mode[data-disabled="1"]{cursor:default;
+color:var(--dsw-alias-label-dimmed,var(--dsw-alias-label-tertiary,#8a8f98))}
+.dsh-oc-set-mode[data-disabled="1"] input{cursor:default}
+.dsh-oc-set-label{display:block;margin:0 0 6px;font-weight:500}
+.dsh-oc-set-text{box-sizing:border-box;display:block;width:100%;min-height:160px;padding:10px 12px;
+border-radius:var(--dsw-radius-sm,8px);
+border:.5px solid var(--dsw-alias-border-l3,rgba(128,128,128,.36));
+background:var(--dsw-alias-bg-layer-1,transparent);
+color:var(--dsw-alias-label-primary,inherit);font-family:var(--dsw-font-family,inherit);
+font-size:13px;line-height:1.6;resize:vertical}
+.dsh-oc-set-text:focus-visible{outline:2px solid var(--dsw-alias-brand-primary,#2563eb);outline-offset:1px}
+.dsh-oc-set-text:disabled{opacity:.6}
+.dsh-oc-set-hint{margin:6px 0 0;font-size:12px;line-height:18px;
+color:var(--dsw-alias-label-tertiary,#8a8f98)}
+.dsh-oc-set-row{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin:12px 0 0}
+.dsh-oc-set-btn{box-sizing:border-box;height:28px;padding:0 12px;cursor:pointer;
+border-radius:var(--dsw-radius-sm,8px);
+border:.5px solid var(--dsw-alias-border-l2,rgba(128,128,128,.36));
+background:transparent;color:var(--dsw-alias-label-primary,inherit);
+font-family:var(--dsw-font-family,inherit);font-size:13px;line-height:1}
+.dsh-oc-set-btn:hover:not(:disabled){background:var(--dsw-alias-interactive-bg-hover,rgba(128,128,128,.12))}
+.dsh-oc-set-btn:disabled{opacity:.5;cursor:default}
+.dsh-oc-set-btn[data-primary="1"]{background:var(--dsw-alias-brand-primary,#2563eb);
+border-color:transparent;color:var(--dsw-alias-label-primary-foreground,#fff)}
+/* 栏内的小按钮：不要抢主按钮的视觉重量，靠上边距与两栏标题拉开层级。 */
+.dsh-oc-set-btn-quiet{height:24px;margin:8px 0 0;padding:0 8px;font-size:12px;
+border-color:transparent;color:var(--dsw-alias-label-secondary,#6b7280)}
+.dsh-oc-set-btn-quiet:hover:not(:disabled){color:var(--dsw-alias-label-primary,inherit)}
+.dsh-oc-set-status{margin:8px 0 0;font-size:12px;color:var(--dsw-alias-label-secondary,#6b7280)}
+.dsh-oc-set-status[data-tone="error"]{color:var(--dsw-alias-state-error-primary,#e5484d)}
+.dsh-oc-set-pre{box-sizing:border-box;margin:0;padding:10px 12px;max-height:280px;overflow:auto;
+border-radius:var(--dsw-radius-sm,8px);
+border:.5px solid var(--dsw-alias-border-l1,rgba(128,128,128,.24));
+background:var(--dsw-alias-bg-layer-1,transparent);
+color:var(--dsw-alias-label-secondary,#6b7280);
+font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12px;line-height:1.55;
+white-space:pre-wrap;word-break:break-word}
+/* 两栏预览：窄窗自动落成一栏，长文本留在自己的滚动区里，不把面板撑横。 */
+.dsh-oc-set-cols{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin:0 0 8px}
+.dsh-oc-set-col{min-width:0}
+.dsh-oc-set-col-title{margin:0 0 6px;font-size:12px;font-weight:600;
+color:var(--dsw-alias-label-secondary,#6b7280)}
+.dsh-oc-set-note{margin:6px 0 0;font-size:12px;color:var(--dsw-alias-label-tertiary,#8a8f98)}
+@media (max-width:767px){
+.dsh-oc-set{max-width:none}
+.dsh-oc-set-cols{grid-template-columns:1fr}
+.dsh-oc-set-pre{max-height:220px;overflow:auto;white-space:pre-wrap}
+}
+`
+
+    /** 设置页样式表：独立 tagId，与开关样式各自幂等。 */
+    function installSetStyles() {
+      if (typeof document === 'undefined') return
+      const tagId = PACKAGE + '/overclock-settings.css'
+      if (document.querySelector('style[data-plugin-css=' + JSON.stringify(tagId) + ']') !== null) return
+      const tag = document.createElement('style')
+      tag.dataset.plugin = PACKAGE
+      tag.dataset.pluginCss = tagId
+      tag.textContent = SET_CSS
       document.head.appendChild(tag)
     }
 
@@ -547,8 +735,522 @@ transition:none !important;animation:none !important}}
       )
     }
 
+    // ── 设置页（settings.section）────────────────────────────────────────
+    // 官方 ContextBody.tsx:15 的口径：超过 20000 字符就不再整段塞进 DOM，
+    // 只显示前 20000 字符 + 一行"共 N 字符，已截断" + 一个"复制全部"。
+    // 不做分片 setState / 展开状态机 —— 一段系统提示词不值得那套机器。
+    const MAX_CHARS = 20000
+
+    const MODES = [
+      { value: 'custom-only', label: 'settings.modeCustom' },
+      { value: 'overclock-only', label: 'settings.modeOverclock' },
+      { value: 'both', label: 'settings.modeBoth' },
+    ]
+
+    /** `{message}` 是最简单的插值：官方 t 也吃第二参数做同样的替换。 */
+    function fmt(text, vars) {
+      if (vars === undefined || vars === null) return text
+      let out = text
+      for (const key of Object.keys(vars)) out = out.replace('{' + key + '}', String(vars[key]))
+      return out
+    }
+
+    /** 文本截断：只返回展示所需的两个值，纯函数，方便直接断言。 */
+    function truncate(text) {
+      const total = text.length
+      if (total <= MAX_CHARS) return { text, total, truncated: false }
+      return { text: text.slice(0, MAX_CHARS), total, truncated: true }
+    }
+
+    /** 自定义为空时 `custom-only` 不可选：宿主会对这种组合退化成注入出厂文本。 */
+    function isModeDisabled(value, custom) {
+      return value === 'custom-only' && custom.trim().length === 0
+    }
+
+    /**
+     * 能不能保存。
+     *
+     * 为什么不用 `isModeDisabled` 直接判：那个函数管的是"这个单选项能不能点"，
+     * 而保存管的是"当前草稿写进去会不会变成降级组合"。两者在「恢复默认」这个动作上分叉：
+     * 恢复默认 = 清空自定义，若同时也把 mode 设成 `custom-only`，
+     * 单选逻辑会认为该模式不可选、保存也跟着永久禁用 —— 用户点了「恢复默认」就再也存不下去。
+     * （实测过的 bug：`_tmp/v13-probe-reset.mjs` → after reset: save disabled = true）
+     *
+     * 所以：恢复默认落到的模式是 `overclock-only`（明确表示"只注出厂文本"），
+     * 那个组合本身合法，保存可用；而用户手动落到 `custom-only` + 空文本时仍然拦住。
+     *
+     * @param mode 当前草稿模式。
+     * @param custom 当前草稿自定义文本。
+     * @param dirty 草稿是否与已保存值不同。
+     * @returns 是否可保存。
+     */
+    function canSave(mode, custom, dirty) {
+      if (!dirty) return false
+      return !isModeDisabled(mode, custom)
+    }
+
+    /**
+     * 页面渲染的纯函数部分：只把 state 摊成 vnode，不碰 hooks、不碰 DOM。
+     * 交互（保存、刷新预览）在组件里，测试里用极简 React 替身直接调这个函数断言形状。
+     */
+    /**
+     * 把 Remote 返回值收敛成渲染需要的几个值。
+     *
+     * 为什么要做形状收敛：`preview` 是跨进程来的，形状畸形时（缺 `plugin`、缺 `dsh`、
+     * 甚至是个字符串）直接 `preview.plugin.text` 会抛 TypeError，而设置页没有错误边界
+     * —— 一抛就是整页白屏，连"刷新预览"都点不到。宿主正常路径不会给这种值，
+     * 但白屏的代价太高，这里按"缺什么就当没有"处理。
+     *
+     * @param preview `getPromptPreview` 的 value，可能是任何形状。
+     * @returns 渲染需要的派生值。
+     */
+    function previewView(preview) {
+      const empty = {
+        available: false,
+        pluginText: '',
+        pluginShown: { text: '', total: 0, truncated: false },
+        dshAvailable: false,
+        dshText: '',
+        dshShown: { text: '', total: 0, truncated: false },
+        dshTotal: 0,
+        dshTruncated: false,
+        dshReason: '',
+        sessionId: null,
+        source: 'n/a',
+        enabled: false,
+      }
+      if (preview === null || typeof preview !== 'object' || Array.isArray(preview)) return empty
+
+      const pluginRaw = preview.plugin
+      const pluginText = pluginRaw !== null && typeof pluginRaw === 'object' ? String(pluginRaw.text ?? '') : ''
+      const pluginShown = truncate(pluginText)
+      const pluginTruncated = pluginShown.truncated
+        || (pluginRaw !== null && typeof pluginRaw === 'object' && pluginRaw.truncated === true)
+      const pluginTotal = pluginRaw !== null && typeof pluginRaw === 'object' && Number.isFinite(pluginRaw.total)
+        ? pluginRaw.total
+        : pluginShown.total
+
+      const dshRaw = preview.dsh
+      const hasDsh = dshRaw !== null && typeof dshRaw === 'object'
+      const dshAvailable = hasDsh && dshRaw.available === true
+      const dshText = dshAvailable ? String(dshRaw.text ?? '') : ''
+      const dshShown = truncate(dshText)
+      // 宿主会把超长提示词截到传输上限再送（index.js 的 boundPrompt），
+      // 所以"共 N 字符"要用宿主报告的 total，不能只数收到的长度，否则会少报。
+      const dshTotal = dshAvailable && Number.isFinite(dshRaw.total) ? dshRaw.total : dshShown.total
+      const dshTruncated = dshShown.truncated || (dshAvailable && dshRaw.truncated === true)
+
+      return {
+        available: true,
+        pluginText,
+        pluginShown,
+        pluginTruncated,
+        pluginTotal,
+        dshAvailable,
+        dshText,
+        dshShown,
+        dshTotal,
+        dshTruncated,
+        dshReason: hasDsh && typeof dshRaw.reason === 'string' ? dshRaw.reason : '',
+        sessionId: typeof preview.sessionId === 'string' && preview.sessionId.length > 0 ? preview.sessionId : null,
+        source: dshAvailable && typeof dshRaw.source === 'string' ? dshRaw.source : 'n/a',
+        enabled: preview.enabled === true,
+      }
+    }
+
+    function renderSettings(view) {
+      const { t, state } = view
+      const custom = state.custom
+      const customEmpty = custom.trim().length === 0
+      const preview = state.preview
+      const pv = previewView(preview)
+      const previewPluginShown = pv.pluginShown
+      const dshShown = pv.dshShown
+      const dshAvailable = pv.dshAvailable
+      const dshTotal = pv.dshTotal
+      const dshTruncated = pv.dshTruncated
+      const busy = state.phase !== '' || !state.loaded
+
+      return h(
+        'div',
+        { className: 'dsh-oc-set' },
+        h('h3', { className: 'dsh-oc-set-title' }, t('settings.nav')),
+
+        // ── 注入模式 + 自定义文本 ──
+        h(
+          'section',
+          { className: 'dsh-oc-set-card' },
+          h('h4', { className: 'dsh-oc-set-h4' }, t('settings.modeTitle')),
+          h(
+            'div',
+            { className: 'dsh-oc-set-modes', role: 'radiogroup', 'aria-label': t('settings.modeTitle') },
+            MODES.map((mode) => {
+              const disabled = isModeDisabled(mode.value, custom)
+              return h(
+                'label',
+                {
+                  key: mode.value,
+                  className: 'dsh-oc-set-mode',
+                  'data-mode': mode.value,
+                  'data-disabled': disabled ? '1' : '0',
+                  title: disabled ? t('settings.emptyCustomDisabled') : undefined,
+                },
+                h('input', {
+                  type: 'radio',
+                  name: 'dsh-oc-set-mode',
+                  value: mode.value,
+                  checked: state.mode === mode.value,
+                  disabled,
+                  onChange: () => view.onMode(mode.value),
+                }),
+                h('span', null, t(mode.label)),
+              )
+            }),
+          ),
+          customEmpty ? h('p', { className: 'dsh-oc-set-hint' }, t('settings.emptyCustomDisabled')) : null,
+          h('label', { className: 'dsh-oc-set-label', htmlFor: 'dsh-oc-set-custom' }, t('settings.customLabel')),
+          h('textarea', {
+            id: 'dsh-oc-set-custom',
+            className: 'dsh-oc-set-text',
+            value: custom,
+            spellCheck: false,
+            disabled: busy,
+            placeholder: t('settings.customHint'),
+            onChange: (event) => view.onCustom(event.target.value),
+          }),
+          h('p', { className: 'dsh-oc-set-hint' }, t('settings.customHint')),
+          h(
+            'div',
+            { className: 'dsh-oc-set-row' },
+            h(
+              'button',
+              {
+                type: 'button',
+                className: 'dsh-oc-set-btn',
+                'data-primary': '1',
+                // 能不能存由 canSave 判：它有单独的注释说明为什么不复用 isModeDisabled。
+                disabled: busy || !canSave(state.mode, custom, state.dirty),
+                onClick: view.onSave,
+              },
+              state.phase === 'saving' ? t('settings.saving') : t('settings.save'),
+            ),
+            h(
+              'button',
+              {
+                type: 'button',
+                className: 'dsh-oc-set-btn',
+                disabled: busy,
+                onClick: view.onReset,
+              },
+              t('settings.reset'),
+            ),
+          ),
+          state.status === '' ? null : h('p', {
+            className: 'dsh-oc-set-status',
+            'data-tone': state.statusTone === '' ? 'info' : state.statusTone,
+          }, state.status),
+          state.degraded ? h('p', { className: 'dsh-oc-set-hint' }, t('settings.degradedHint')) : null,
+        ),
+
+        // ── 出厂文本：只读 + 一键复制到自定义框 ──
+        h(
+          'section',
+          { className: 'dsh-oc-set-card' },
+          h('h4', { className: 'dsh-oc-set-h4' }, t('settings.factoryTitle')),
+          h('pre', { className: 'dsh-oc-set-pre' }, state.defaultText),
+          h(
+            'div',
+            { className: 'dsh-oc-set-row' },
+            h(
+              'button',
+              {
+                type: 'button',
+                className: 'dsh-oc-set-btn',
+                disabled: busy || !state.loaded,
+                onClick: view.onCopyToCustom,
+              },
+              state.copied === 'factory' ? t('settings.copied') : t('settings.copyToCustom'),
+            ),
+          ),
+        ),
+
+        // ── 预览：两栏 + 会话标识 + 刷新 ──
+        h(
+          'section',
+          { className: 'dsh-oc-set-card' },
+          h('h4', { className: 'dsh-oc-set-h4' }, t('settings.previewTitle')),
+          h(
+            'div',
+            { className: 'dsh-oc-set-row' },
+            // 宿主找不到任何会话时 sessionId 是 null（index.js 的三号降级分支），
+            // 不能 String(null) 显示成 "null"。
+            h('span', { className: 'dsh-oc-set-status' }, pv.available === false
+              ? ''
+              : pv.sessionId === null
+                ? t('settings.previewNoSession')
+                : fmt(t('settings.previewSession'), {
+                    id: String(pv.sessionId).slice(0, 8),
+                    source: pv.source,
+                  })),
+            h(
+              'button',
+              {
+                type: 'button',
+                className: 'dsh-oc-set-btn',
+                disabled: state.previewPhase === 'loading',
+                onClick: view.onRefresh,
+              },
+              state.previewPhase === 'loading' ? t('settings.previewLoading') : t('settings.previewRefresh'),
+            ),
+          ),
+          state.previewPhase === 'error'
+            ? h('p', { className: 'dsh-oc-set-status', 'data-tone': 'error' },
+                fmt(t('settings.previewUnavailable'), { reason: state.previewError }))
+            : null,
+          // 冷会话要走磁盘 replay（实测最坏 730ms 解压 + 672ms），必须有明确的 loading 态。
+          state.previewPhase === 'loading' && preview === null
+            ? h('p', { className: 'dsh-oc-set-status' }, t('settings.previewLoading'))
+            : null,
+          // 开关关着也照样显示"将注入什么" —— 预览回答的是"配了什么"，
+          // 实际是否进提示词是 enabled && text !== ''，另起一行说明。
+          preview === null
+            ? null
+            : h(
+                'div',
+                { className: 'dsh-oc-set-cols' },
+                h(
+                  'div',
+                  { className: 'dsh-oc-set-col' },
+                  h('p', { className: 'dsh-oc-set-col-title' }, t('settings.previewPlugin')),
+                  h('pre', { className: 'dsh-oc-set-pre' }, previewPluginShown.text),
+                  pv.pluginTruncated
+                    ? h('p', { className: 'dsh-oc-set-note' },
+                        fmt(t('settings.previewTruncated'), { total: pv.pluginTotal }))
+                    : null,
+                  pv.enabled ? null : h('p', { className: 'dsh-oc-set-note' }, t('settings.switchOffHint')),
+                  // 「复制全部」按栏各给一个：之前整页只有一个、且永远复制左栏，
+                  // 右栏被截断时点它会拿到左栏那几十个字符（复核实测的语义错位）。
+                  pv.pluginTruncated
+                    ? h(
+                        'button',
+                        {
+                          type: 'button',
+                          className: 'dsh-oc-set-btn dsh-oc-set-btn-quiet',
+                          onClick: view.onCopyPlugin,
+                        },
+                        state.copied === 'plugin' ? t('settings.copied') : t('settings.copyAll'),
+                      )
+                    : null,
+                ),
+                h(
+                  'div',
+                  { className: 'dsh-oc-set-col' },
+                  h('p', { className: 'dsh-oc-set-col-title' }, t('settings.previewDsh')),
+                  dshAvailable
+                    ? h('pre', { className: 'dsh-oc-set-pre' }, dshShown.text)
+                    : h('p', { className: 'dsh-oc-set-note' },
+                        fmt(t('settings.previewUnavailable'), { reason: pv.dshReason })),
+                  dshTruncated
+                    ? h('p', { className: 'dsh-oc-set-note' },
+                        fmt(t('settings.previewTruncated'), { total: dshTotal }))
+                    : null,
+                  dshTruncated
+                    ? h(
+                        'button',
+                        {
+                          type: 'button',
+                          className: 'dsh-oc-set-btn dsh-oc-set-btn-quiet',
+                          onClick: view.onCopyDsh,
+                        },
+                        state.copied === 'dsh' ? t('settings.copied') : t('settings.copyAll'),
+                      )
+                    : null,
+                ),
+              ),
+        ),
+      )
+    }
+
+    /**
+     * 设置页组件。props 只有三类：
+     *   1) shell 给的 close —— 唯一 owner prop，且最后合并，自己不要再返回；
+     *   2) locale 给的 t   —— 注册时写了 locale: NS 才有；
+     *   3) inject 返回的 api。
+     * 不拿 ctx（官方做法：组件只收数据与回调）。
+     */
+    function OverclockSettings(props) {
+      const safe = props === undefined || props === null ? {} : props
+      const t = typeof safe.t === 'function' ? safe.t : (key) => key
+      const api = typeof safe.api === 'function' ? safe.api : null
+
+      const [custom, setCustom] = React.useState('')
+      const [mode, setMode] = React.useState('custom-only')
+      const [defaultText, setDefaultText] = React.useState('')
+      const [loaded, setLoaded] = React.useState(false)
+      const [dirty, setDirty] = React.useState(false)
+      /** '' | 'saving' */
+      const [phase, setPhase] = React.useState('')
+      const [status, setStatus] = React.useState('')
+      const [statusTone, setStatusTone] = React.useState('')
+      const [degraded, setDegraded] = React.useState(false)
+      const [copied, setCopied] = React.useState('')
+      const [preview, setPreview] = React.useState(null)
+      /** 'loading' | 'idle' | 'error' —— 挂载即取预览，所以初值就是 loading。 */
+      const [previewPhase, setPreviewPhase] = React.useState('loading')
+      const [previewError, setPreviewError] = React.useState('')
+      const seq = React.useRef(0)
+
+      const call = (name, args) => {
+        if (api === null) return Promise.reject(new Error('the overclock Remote namespace is not mounted'))
+        try {
+          return Promise.resolve(api()[name].apply(null, args))
+        } catch (error) {
+          return Promise.reject(error)
+        }
+      }
+
+      const refreshPreview = React.useCallback(() => {
+        const ticket = ++seq.current
+        setPreviewPhase('loading')
+        setPreviewError('')
+        call('getPromptPreview', [])
+          .then((remote) => {
+            if (ticket !== seq.current) return
+            setPreview(unwrap(remote))
+            setPreviewPhase('idle')
+          })
+          .catch((error) => {
+            if (ticket !== seq.current) return
+            setPreviewPhase('error')
+            setPreviewError(error && error.message ? error.message : String(error))
+          })
+      }, [api])
+
+      React.useEffect(() => {
+        call('getInjection', [])
+          .then((remote) => {
+            const value = unwrap(remote)
+            setCustom(String(value.custom === undefined || value.custom === null ? '' : value.custom))
+            setMode(value.mode)
+            setDefaultText(String(value.defaultText === undefined || value.defaultText === null ? '' : value.defaultText))
+            setDegraded(value.degraded === true)
+            setLoaded(true)
+            setDirty(false)
+          })
+          .catch((error) => {
+            setStatusTone('error')
+            setStatus(fmt(t('settings.loadFailed'), { message: error && error.message ? error.message : String(error) }))
+          })
+        refreshPreview()
+      }, [api, refreshPreview])
+
+      const onCustom = (next) => {
+        setCustom(next)
+        setDirty(true)
+        setStatus('')
+      }
+
+      const onMode = (next) => {
+        if (isModeDisabled(next, custom)) return
+        setMode(next)
+        setDirty(true)
+        setStatus('')
+      }
+
+      const onSave = () => {
+        if (phase !== '' || !loaded) return
+        setPhase('saving')
+        setStatus('')
+        call('setInjection', [{ custom, mode }])
+          .then((remote) => {
+            // 以宿主返回值为准，不用乐观值掩盖失败。
+            const value = unwrap(remote)
+            setCustom(String(value.custom === undefined || value.custom === null ? '' : value.custom))
+            setMode(value.mode)
+            setDefaultText(String(value.defaultText === undefined || value.defaultText === null ? '' : value.defaultText))
+            setDegraded(value.degraded === true)
+            setDirty(false)
+            setStatusTone('')
+            setStatus(t('settings.saved'))
+            refreshPreview()
+          })
+          .catch((error) => {
+            setStatusTone('error')
+            setStatus(fmt(t('settings.saveFailed'), { message: error && error.message ? error.message : String(error) }))
+          })
+          .then(() => setPhase(''))
+      }
+
+      const onCopyToCustom = () => {
+        setCustom(defaultText)
+        setDirty(true)
+        setStatus('')
+        setCopied('factory')
+      }
+
+      /**
+       * 恢复默认 = 清空自定义 + 回到「只注出厂文本」。
+       *
+       * 为什么不是回到 `custom-only`：那是"仅我的自定义"，自定义被清空后这个组合不合法
+       * （见 canSave 的注释），会把保存键永久锁死。`overclock-only` 语义正确且可保存。
+       */
+      const onReset = () => {
+        setCustom('')
+        setMode('overclock-only')
+        setDirty(true)
+        setStatus('')
+        setCopied('')
+      }
+
+      /** 统一往剪贴板写一次，并给出「已复制」反馈。剪贴板不可用时静默跳过（不该因此报错）。 */
+      const copyText = (text, mark) => {
+        if (typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+          navigator.clipboard.writeText(text).catch(() => {})
+        }
+        setCopied(mark)
+      }
+
+      /** 复制左栏（本插件注入）的**全文**——不是截断后的显示值，也不信任 preview 的形状。 */
+      const onCopyPlugin = () => {
+        copyText(previewView(preview).pluginText, 'plugin')
+      }
+
+      /** 复制右栏（DSH 自身提示词）的全文。 */
+      const onCopyDsh = () => {
+        copyText(previewView(preview).dshText, 'dsh')
+      }
+
+      return renderSettings({
+        t,
+        state: {
+          custom,
+          mode,
+          defaultText,
+          loaded,
+          dirty,
+          phase,
+          status,
+          statusTone,
+          degraded,
+          copied,
+          preview,
+          previewPhase,
+          previewError,
+        },
+        onCustom,
+        onMode,
+        onSave,
+        onReset,
+        onCopyToCustom,
+        onCopyPlugin,
+        onCopyDsh,
+        onRefresh: refreshPreview,
+      })
+    }
+
     async function apply(ctx) {
       installStyles()
+      installSetStyles()
       ctx.effect(() => ctx.locale.register(NS, DICTIONARY), 'overclock:dictionary')
       await ctx.remote.$mount(CONTRIBUTION)
       const t = ctx.locale.bind(NS)
@@ -575,9 +1277,43 @@ transition:none !important;animation:none !important}}
           ),
         'overclock.slot',
       )
+      // 设置页：settings.section 不是常驻槽（声明挂在 sidebar.settings 的 children 里，
+      // 且被 remoteAccess.whenAccess('settings/describe') 包着），所以必须 inject 等声明，
+      // 并用 ctx.effect 管理注册，fiber 卸载后不留残影。
+      ctx.effect(
+        () =>
+          ctx.slots.inject('settings.section', () =>
+            ctx.slots.register(
+              {
+                name: 'settings.section',
+                id: SECTION_ID,
+                // 60：官方是 0/10/15/20，生态 dsh-nature 用 80，取中间留出插队空间。
+                order: 60,
+                // thunk：切语言时无需重新注册。
+                label: () => t('settings.nav'),
+                locale: NS,
+                registrant: PACKAGE,
+                // 只放数据与回调。t / close 由 shell 在 renderEntry 里最后 spread 覆盖，
+                // 这里再返回一次只会被静默覆盖（settings 这条路没有 prop 重叠守卫）。
+                inject: () => ({ api: namespaceApi }),
+              },
+              OverclockSettings,
+            ),
+          ),
+        'overclock.settings',
+      )
     }
 
     exports.inject = ['slots', 'locale', 'remote']
+    // 页面里"纯函数"的一部分单独导出，只给测试用：
+    // 极简 React 替身没有 re-render，交互式断言跑不起来，但截断与禁用判定都是纯逻辑，
+    // 直接断言它们比造一套假渲染机制可靠。生产代码路径不读这个字段。
+    // 定义成**不可枚举**：宿主的插件加载器只会看到 inject / apply 两个键，
+    // 不会因为多出来的键做任何判断。
+    Object.defineProperty(exports, '__internals', {
+      value: { MAX_CHARS, truncate, isModeDisabled, renderSettings, MODES, SET_CSS },
+      enumerable: false,
+    })
     exports.apply = apply
     return module.exports
   },

@@ -23,8 +23,8 @@
  * @module @zws/dsh-overclock-mode
  */
 
-import { readFileSync } from 'node:fs'
-import { mkdir, rename, unlink, writeFile } from 'node:fs/promises'
+import { constants as fsConstants, readFileSync } from 'node:fs'
+import { copyFile, mkdir, rename, unlink, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 
@@ -47,6 +47,34 @@ const DEFAULT_INSTRUCTIONS =
 const MAX_LINEAGE = 32
 /** sessionId 的长度上限：只用来挡住明显不是 id 的输入，不做格式猜测。 */
 const MAX_SESSION_ID = 200
+/**
+ * 状态文件格式版本。
+ *
+ * v1 只有 `sessions`；v2 追加全局的 `injection`（自定义文本 + 生效模式）。
+ * 旧的 v1.2.x 装机副本**同时存在**（用户没重启前两个版本可能轮流跑），
+ * 而它会把整个文件重写成 `{version:1, sessions}` —— 一次 toggle 就把 `injection` 从磁盘抹掉。
+ * 因此首次写 v2 之前先留一份 `.v1.bak`，让用户至少能手工找回自定义文本。
+ */
+const STATE_VERSION = 2
+/** 备份文件名后缀：只在从 v1 升级到 v2 时写一次。 */
+const V1_BACKUP_SUFFIX = '.v1.bak'
+/**
+ * 注入模式三值。为什么不是两个布尔（"用自定义" + "用出厂"）：两个布尔有 4 种组合，
+ * 其中"两个都不用"是空段落，对用户是个无意义的第 4 选项；三值把合法状态说死。
+ */
+const INJECTION_MODES = ['custom-only', 'overclock-only', 'both']
+/** 默认模式：用户已定「仅我的自定义」为默认（D2）。 */
+const DEFAULT_MODE = 'custom-only'
+
+/** 模式词表之外一律回落到默认值：坏状态不能让设置页打不开。 */
+function modeOf(value) {
+  return INJECTION_MODES.includes(value) ? value : DEFAULT_MODE
+}
+
+/** 自定义文本必须是 string；其余（null/数字/对象）一律当空串。 */
+function customOf(value) {
+  return typeof value === 'string' ? value : ''
+}
 
 /** 与官方 install 同一套 home 解析顺序：显式 config > DSH_HOME > ~/.dsh。 */
 function resolveDshHome(explicit) {
@@ -73,6 +101,96 @@ function requireSessionId(value) {
   return id
 }
 
+/** 把消息的 `content` 数组里所有 text 块拼起来；没有 text 块就是 undefined。 */
+function textOfContent(content) {
+  if (!Array.isArray(content)) return undefined
+  let text = ''
+  for (const block of content) {
+    if (block === null || typeof block !== 'object') continue
+    if (block.type !== 'text') continue
+    if (typeof block.text !== 'string') continue
+    text += block.text
+  }
+  return text.length > 0 ? text : undefined
+}
+
+/**
+ * 从活会话的 `deriveMessages()` 结果里取最后一版系统提示词。
+ *
+ * 为什么取**最后一条** system 消息：每跑一步都可能重新装配，前面的版本是历史，
+ * 用户要看的是"下一次/刚发生的这次"。
+ *
+ * @param messages `deriveMessages()` 的返回值。
+ * @returns 系统提示词正文；没有非空 system 消息时 undefined。
+ */
+function systemTextOfMessages(messages) {
+  if (!Array.isArray(messages)) return undefined
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    const message = messages[index]
+    if (message === null || typeof message !== 'object') continue
+    if (message.role !== 'system') continue
+    const text = textOfContent(message.content)
+    if (text !== undefined) return text
+  }
+  return undefined
+}
+
+/**
+ * 从冷会话的 `readSurface().events` 里取最后一版系统提示词。
+ *
+ * 为什么只认 `system/message` 事件：`filterEvents`/全文搜索走的是
+ * `extraction.ts:15-44`，那里根本没有 `system/message` 分支（394 条 doc 实测 0 条命中），
+ * 所以只能直接读事件流。
+ *
+ * @param events `readSurface()` 返回的当前 surface 事件。
+ * @returns 系统提示词正文；没有时 undefined。
+ */
+function systemTextOfEvents(events) {
+  if (!Array.isArray(events)) return undefined
+  for (let index = events.length - 1; index >= 0; index -= 1) {
+    const event = events[index]
+    if (event === null || typeof event !== 'object') continue
+    if (event.type !== 'system/message') continue
+    const text = textOfContent(event.data?.message?.content)
+    if (text !== undefined) return text
+  }
+  return undefined
+}
+
+/**
+ * 预览里 DSH 提示词的**传输**上限。
+ *
+ * 为什么要限：真实会话的这份提示词实测 12KB~238KB（本机样本 169253 / 238907 字符）。
+ * 设置页每次打开、每次保存后都会再取一次预览，整份来回传没有意义 ——
+ * 页面本来也只显示前 20000 字符（对齐官方 ContextBody.tsx 的 MAX_CHARS）。
+ *
+ * 为什么留到 200000 而不是页面的 20000：用户可能点「复制全部」想要完整文本，
+ * 留一个比显示上限大一个量级的天花板，既挡住 238KB 那种极端，又保留常见长度的完整内容。
+ */
+const PREVIEW_TRANSPORT_LIMIT = 200000
+
+/**
+ * 把任意文本套上传输上限。
+ *
+ * @param value 原始文本（非 string 一律当空串）。
+ * @returns `{text, truncated, total}`，`total` 永远是截断前的真实长度。
+ */
+function boundText(value) {
+  const text = typeof value === 'string' ? value : ''
+  if (text.length <= PREVIEW_TRANSPORT_LIMIT) return { text, truncated: false, total: text.length }
+  return { text: text.slice(0, PREVIEW_TRANSPORT_LIMIT), truncated: true, total: text.length }
+}
+
+/**
+ * 把预览里的 DSH 段落套上传输上限，并如实报告是否截断。
+ *
+ * @param dsh `pickLivePreview` / `readColdPreview` 给出的 `{available, source, text}`。
+ * @returns 同上，但 `text` 不超过 `PREVIEW_TRANSPORT_LIMIT`，额外带 `truncated` / `total`。
+ */
+function boundPrompt(dsh) {
+  return { available: true, source: dsh.source, ...boundText(dsh.text) }
+}
+
 /** 超频模式状态：按会话的开关、注入文本，以及浏览器侧的 `remote.overclock`。 */
 class OverclockService {
   /**
@@ -85,6 +203,10 @@ class OverclockService {
     this.instructions = instructionsOf(config)
     /** @type {Map<string, boolean>} 显式设置过的会话；没有条目 = 继承或默认关。 */
     this.sessions = new Map()
+    /** 全局注入配置（每会话共用一份，D1）。 */
+    this.injection = { custom: '', mode: DEFAULT_MODE }
+    /** 磁盘上读到的版本号；只有 < STATE_VERSION 才需要写 `.v1.bak`。 */
+    this.loadedVersion = STATE_VERSION
     /** 写盘串行链：两次连点不会互相覆盖。 */
     this.writeChain = Promise.resolve()
     /** Gateway 的 SRC 兜底靠这个绑定把服务认成 Remote 命名空间（形状同 dsh-ops 的 RuntimeActions）。 */
@@ -115,6 +237,16 @@ class OverclockService {
       return
     }
     const sessions = parsed === null || typeof parsed !== 'object' ? undefined : parsed.sessions
+    // 版本号只用于决定"要不要留 v1 备份"：读入本身不按版本分支，
+    // 缺字段/字段坏掉都按默认值补齐，这样 v1/v2/手改出半截的文件都能读。
+    const version = parsed === null || typeof parsed !== 'object' ? undefined : parsed.version
+    this.loadedVersion = Number.isInteger(version) ? version : 1
+    const injection = parsed === null || typeof parsed !== 'object' ? undefined : parsed.injection
+    const source = injection === null || typeof injection !== 'object' ? undefined : injection
+    this.injection = {
+      custom: customOf(source?.custom),
+      mode: modeOf(source?.mode),
+    }
     if (sessions === null || typeof sessions !== 'object') return
     for (const [id, enabled] of Object.entries(sessions)) {
       // 只认形状正确的键与非布尔以外的值一律丢弃：坏文件不能让装配抛错。
@@ -177,7 +309,203 @@ class OverclockService {
   promptText(context) {
     const session = context?.agent?.session
     if (session === undefined || session === null || typeof session.id !== 'string') return ''
-    return this.resolveState(session.id).enabled ? this.instructions : ''
+    return this.resolveState(session.id).enabled ? this.resolveInjection().text : ''
+  }
+
+  /**
+   * 按当前注入模式拼出真正要注入的文本（**与会话开关无关**，开关由调用方组合）。
+   *
+   * 为什么要 trim：`renderPrompt` 只按 `length > 0` 过滤段落、不 trim 内容，
+   * 不 trim 的话自定义文本前后的空白会变成提示词里的空行。
+   * 为什么用 `this.instructions` 而不是 `DEFAULT_INSTRUCTIONS`：前者可能被
+   * `config.instructions` 覆盖，返回默认常量会让"预览"和"实际注入"不是同一份文本。
+   *
+   * @returns {{text: string, degraded: boolean}} `degraded` = 选了「仅我的自定义」但自定义为空，
+   *   此时退回出厂文本（否则就是空注入，关着开关和配错了看起来一模一样）。
+   */
+  resolveInjection() {
+    const custom = this.injection.custom.trim()
+    const hasCustom = custom.length > 0
+    const mode = this.injection.mode
+    if (mode === 'overclock-only') return { text: this.instructions, degraded: false }
+    if (mode === 'both') {
+      return { text: hasCustom ? custom + '\n\n' + this.instructions : this.instructions, degraded: false }
+    }
+    // custom-only：设置页禁止保存空自定义（选项置灰），但状态文件可能被手改出来，宿主仍要能跑并如实标记。
+    return hasCustom ? { text: custom, degraded: false } : { text: this.instructions, degraded: true }
+  }
+
+  /** 与模式无关的一小段状态：`promptText` / `getPromptPreview` 共用，避免两处各写一套拼接。 */
+  injectionState() {
+    return {
+      custom: this.injection.custom,
+      mode: this.injection.mode,
+      defaultText: this.instructions,
+      degraded: this.resolveInjection().degraded,
+    }
+  }
+
+  /** 读全局注入配置。零参数：设置页只需要这一份。 */
+  async getInjection() {
+    return this.injectionState()
+  }
+
+  /**
+   * 写全局注入配置。
+   *
+   * 校验必须在服务里做：Gateway 的 SRC 侧只 `assertJsonValue`（保证能序列化），
+   * 不校验形状，所以这里是唯一防线。校验失败**整体不改内存**，
+   * 写盘失败也整体回滚 —— 否则浏览器侧以为保存成功，重启后配置就没了。
+   *
+   * @param injection 要保存的配置（`{custom, mode}`）。
+   */
+  async setInjection(injection) {
+    if (injection === null || typeof injection !== 'object' || Array.isArray(injection)) {
+      throw new Error('overclock: `injection` must be an object')
+    }
+    const mode = injection.mode
+    if (!INJECTION_MODES.includes(mode)) {
+      throw new Error('overclock: `injection.mode` must be one of ' + INJECTION_MODES.join(', '))
+    }
+    const custom = injection.custom
+    if (typeof custom !== 'string') throw new Error('overclock: `injection.custom` must be a string')
+    const previous = this.injection
+    this.injection = { custom, mode }
+    try {
+      await this.persist()
+    } catch (error) {
+      this.injection = previous
+      throw error
+    }
+    this.changed()
+    return this.injectionState()
+  }
+
+  /**
+   * 预览：本插件下一次装配会产出什么 + 宿主自己那份系统提示词。
+   *
+   * **零参数**：`settings.section` 是 root scope，owner props 只有 `{close}`，
+   * 设置页拿不到 sessionId，所以会话由宿主自选（D5：最近一个真正跑过模型的）。
+   *
+   * **绝不调 `systemPrompt.assemble()`**：实测那条路会触发 working-directory 的
+   * 段落监听器 → `session.append('working-directory/change')` 写进真实会话日志，
+   * 用户会看到莫名其妙的 notice，还会算进 turn 历史。宁可只读现成的 `system/message`。
+   */
+  async getPromptPreview() {
+    // 本插件文本也过传输上限：它是用户自己填的，理论上可以塞进几百万字符，
+    // 那种长度整份送到浏览器会把设置页卡住（实测 custom=5,000,000 → 全量返回）。
+    const pluginText = boundText(this.resolveInjection().text)
+    const plugin = {
+      text: pluginText.text,
+      truncated: pluginText.truncated,
+      total: pluginText.total,
+    }
+    // 预览里的 injection 只带设置页用得上的三样；`defaultText` 由 getInjection 提供，不在这里重复。
+    const injection = { custom: this.injection.custom, mode: this.injection.mode, degraded: this.resolveInjection().degraded }
+    const live = this.pickLivePreview()
+    if (live !== undefined) {
+      return {
+        sessionId: live.sessionId,
+        enabled: this.resolveState(live.sessionId).enabled,
+        plugin,
+        dsh: boundPrompt(live.dsh),
+        injection,
+      }
+    }
+    const cold = await this.readColdPreview()
+    if (cold !== undefined) {
+      return {
+        sessionId: cold.sessionId,
+        enabled: this.resolveState(cold.sessionId).enabled,
+        plugin,
+        dsh: boundPrompt(cold.dsh),
+        injection,
+      }
+    }
+    return {
+      sessionId: null,
+      enabled: false,
+      plugin,
+      dsh: { available: false, reason: 'no-session' },
+      injection,
+    }
+  }
+
+  /**
+   * 活会话里找最近一个真有 system 提示词的。
+   *
+   * 从末尾（最新）往前扫：用户要看的是"我刚才那次请求到底收到了什么"，
+   * 而不是某个几天前的老会话。只读 `deriveMessages()`（缓存过的派生历史），
+   * 不碰磁盘。
+   *
+   * @returns {{sessionId: string, dsh: object} | undefined}
+   */
+  pickLivePreview() {
+    const list = this.listLiveSessions()
+    for (let index = list.length - 1; index >= 0; index -= 1) {
+      const session = list[index]
+      if (typeof session?.id !== 'string' || session.id.length === 0) continue
+      let text
+      try {
+        text = systemTextOfMessages(session.deriveMessages())
+      } catch {
+        // 单个会话派生失败（日志正在追加/投影未就绪）不该让整个预览炸掉，换下一个。
+        continue
+      }
+      if (text === undefined) continue
+      return { sessionId: session.id, dsh: { available: true, source: 'live', text } }
+    }
+    return undefined
+  }
+
+  /** `ctx.get('sessions').list()`；服务没挂载或形状不对就返回空数组，不抛错。 */
+  listLiveSessions() {
+    const sessions = this.ctx.get('sessions')
+    if (sessions === undefined || sessions === null || typeof sessions.list !== 'function') return []
+    try {
+      const list = sessions.list()
+      return Array.isArray(list) ? list : []
+    } catch {
+      return []
+    }
+  }
+
+  /**
+   * 冷会话兜底：活会话全都没有 system 消息（典型是刚重启，没有任何 agent 在跑）时，
+   * 从磁盘取最新一条会话读冷快照。
+   *
+   * 代价边界：`readSurface` 会整份解压 + replay，16MB 日志实测 ~1.4s。
+   * 所以**只读一条**（最新），且只在活会话全无时才走。
+   *
+   * @returns {Promise<{sessionId: string, dsh: object} | undefined>} 任何失败都返回 undefined。
+   */
+  async readColdPreview() {
+    const query = this.ctx.get('sessionQuery')
+    if (query === undefined || query === null || typeof query.listSessions !== 'function') return undefined
+    let records
+    try {
+      records = await query.listSessions()
+    } catch {
+      return undefined
+    }
+    if (!Array.isArray(records) || records.length === 0) return undefined
+    // listSessions 文档承诺 newest-first；这里不依赖它，显式按 createdAt 取最新。
+    let newest
+    for (const record of records) {
+      const id = record?.header?.id
+      if (typeof id !== 'string' || id.length === 0) continue
+      if (newest === undefined || (record.header.createdAt ?? 0) > (newest.header.createdAt ?? 0)) newest = record
+    }
+    if (newest === undefined || typeof query.readSurface !== 'function') return undefined
+    let surface
+    try {
+      surface = await query.readSurface(newest.header.id)
+    } catch {
+      return undefined
+    }
+    const text = systemTextOfEvents(surface?.events)
+    if (text === undefined) return undefined
+    return { sessionId: newest.header.id, dsh: { available: true, source: 'surface', text } }
   }
 
   /** 一个会话的完整状态，浏览器侧就是读它。 */
@@ -230,8 +558,16 @@ class OverclockService {
   /** 同目录 rename 写盘；快照在真正执行时再取，避免并发下写回旧值。 */
   persist() {
     const run = async () => {
-      const snapshot = { version: 1, sessions: Object.fromEntries(this.sessions) }
+      // 快照必须在 `run()` 里取：`setEnabled` 与 `setInjection` 共用这条链，
+      // 在调用时刻取快照会让后入队的那个写回前者之前的旧值。
+      const snapshot = {
+        version: STATE_VERSION,
+        sessions: Object.fromEntries(this.sessions),
+        injection: { custom: this.injection.custom, mode: this.injection.mode },
+      }
       await mkdir(dirname(this.file), { recursive: true })
+      // 只在真正把 v1 覆盖成 v2 之前留备份，且只留一次（用户改第二遍时 .bak 已是升级前的原件）。
+      if (this.loadedVersion < STATE_VERSION) await this.backupV1()
       const temp = this.file + '.' + process.pid.toString(36) + '-' + Date.now().toString(36) + '.tmp'
       await writeFile(temp, JSON.stringify(snapshot, null, 2) + '\n', 'utf8')
       try {
@@ -240,10 +576,31 @@ class OverclockService {
         await unlink(temp).catch(() => {})
         throw error
       }
+      this.loadedVersion = STATE_VERSION
     }
     const next = this.writeChain.then(run, run)
     this.writeChain = next.then(() => undefined, () => undefined)
     return next
+  }
+
+  /**
+   * 把当前状态文件复制成 `overclock-mode.json.v1.bak`（已存在就不覆盖）。
+   *
+   * 为什么需要：v1.2.x 的装机副本可能在用户重启前继续跑（D7 明确不重启），
+   * 它读 v2 文件时只认 `sessions`，下一次 toggle 就把 `injection` 整段抹掉。
+   * 备份是用户找回自定义文本的最后一条路。
+   *
+   * 为什么 COPYFILE_EXCL 而不是先 stat 再复制：并发写盘时两个 rename 之间没有原子判断的窗口，
+   * `EXCL` 让"已存在则不覆盖"由内核保证。
+   * 为什么失败只告警不抛：备份是补救措施，不能因为磁盘上有个目录占了名字就让开关彻底不能用。
+   */
+  async backupV1() {
+    try {
+      await copyFile(this.file, this.file + V1_BACKUP_SUFFIX, fsConstants.COPYFILE_EXCL)
+    } catch (error) {
+      if (error?.code === 'EEXIST' || error?.code === 'ENOENT') return
+      this.warn('backup-v1', error)
+    }
   }
 
   /** 段落文本变了：广播官方事件，让任何监听提示词变化的投影跟着刷新。 */
@@ -264,11 +621,16 @@ class OverclockService {
 Object.defineProperty(OverclockService.prototype, REMOTE_METHODS, {
   configurable: true,
   value: {
+    // 必须是 1：typert-protocol 对 `version !== 1` 直接抛 TypeError（lib/index.js:435），
+    // 整个 Remote 面会一起死掉 —— 版本号在这里表达的是"描述符格式版本"，不是本插件的状态版本。
     version: 1,
     methods: [
       { method: 'getState', invocation: { kind: 'direct' } },
       { method: 'setEnabled', invocation: { kind: 'direct' } },
       { method: 'toggle', invocation: { kind: 'direct' } },
+      { method: 'getInjection', invocation: { kind: 'direct' } },
+      { method: 'setInjection', invocation: { kind: 'direct' } },
+      { method: 'getPromptPreview', invocation: { kind: 'direct' } },
     ],
   },
 })

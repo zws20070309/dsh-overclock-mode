@@ -18,6 +18,23 @@ vm.runInNewContext(source, { window, console })
 assert.ok(registration, 'the bundle registers with window.__ModuleLoader__')
 assert.equal(registration.id, '@zws/dsh-overclock-mode')
 
+// 顶层零绑定：所有 client bundle 会被纯字符串拼成**同一段脚本**
+// （dsh-client-modules/src/index.ts 的 buildComboScript），
+// 顶层任何 const/let/class/function 与别的 bundle 撞名 = 整个拼合脚本 SyntaxError
+// = 官方 UI 一起挂。这里直接对着源码查：顶格不许出现声明。
+{
+  const topLevelDecl = source
+    .split('\n')
+    .map((line, index) => ({ line, index: index + 1 }))
+    .filter(({ line }) => /^(const|let|var|class|function|import|export)\s/.test(line))
+  assert.equal(topLevelDecl.length, 0,
+    '顶层不许有绑定：' + topLevelDecl.map((d) => d.index + ': ' + d.line.slice(0, 60)).join(' | '))
+  assert.ok(/^window\.__ModuleLoader__\.load\(/m.test(source), '唯一的顶层语句就是那一条 load()')
+  // 只数顶格的那条（文件头注释里也提到过这个名字）。
+  assert.equal(source.split('\n').filter((line) => line.startsWith('window.__ModuleLoader__.load(')).length, 1,
+    '只注册一次')
+}
+
 /** 极简 React 替身：只提供组件本身用到的 hooks。 */
 const React = {
   createElement(type, props, ...children) {
@@ -47,7 +64,7 @@ assert.equal(typeof moduleExports.apply, 'function')
 
 // ── apply：字典、Remote 贡献、槽位注册 ────────────────────────────────────────
 let mounted
-let registered
+const registers = new Map()
 const locales = new Map()
 const calls = []
 const remoteStub = {
@@ -63,6 +80,33 @@ const remoteStub = {
     calls.push(['toggle', sessionId])
     return { ok: true, value: { sessionId, enabled: true, source: 'own', from: null, live: true, instructions: 'x' } }
   },
+  async getInjection() {
+    calls.push(['getInjection'])
+    return { ok: true, value: { custom: '', mode: 'custom-only', defaultText: 'FACTORY', degraded: true } }
+  },
+  async setInjection(injection) {
+    calls.push(['setInjection', injection])
+    return { ok: true, value: { custom: injection.custom, mode: injection.mode, defaultText: 'FACTORY', degraded: false } }
+  },
+  async getPromptPreview() {
+    calls.push(['getPromptPreview'])
+    return { ok: true, value: PREVIEW_OFF }
+  },
+}
+
+/**
+ * 预览桩：开关关着 + 两栏都有文本 —— 正好用来断言「关着也要显示将注入什么」。
+ *
+ * id 用 `0913a3cd-e824-...` 这种形式：前 8 位有区分度，才能验出"只露前 8 位"。
+ * （旧值 `session-1234567890` 的前 8 位是 `session-`，两种截断方式看起来一样，
+ *  配上一条恒真的 assert.ok(数组) 就把"截断没生效"放过去了。）
+ */
+const PREVIEW_OFF = {
+  sessionId: '0913a3cd-e824-45e6-9f9f-927295338d12',
+  enabled: false,
+  plugin: { text: 'PLUGIN TEXT' },
+  dsh: { available: true, source: 'live', text: 'DSH TEXT' },
+  injection: { custom: '', mode: 'custom-only', degraded: false },
 }
 
 const ctx = {
@@ -89,17 +133,29 @@ const ctx = {
   },
   slots: {
     inject(owner, callback) {
-      assert.equal(owner, 'conversation.input.left')
-      return callback()
+      // 只允许这两个槽：conversation.input.left（开关）与 settings.section（设置页）。
+      assert.ok(owner === 'conversation.input.left' || owner === 'settings.section',
+        'unexpected slot: ' + owner)
+      currentSlot = owner
+      try {
+        return callback()
+      } finally {
+        currentSlot = ''
+      }
     },
     register(options, component) {
-      registered = { options, component }
+      assert.equal(options.name, currentSlot, 'registration must target the slot being injected')
+      registers.set(options.name, { options, component })
       return () => {}
     },
   },
 }
+let currentSlot = ''
 
 await moduleExports.apply(ctx)
+
+const registered = registers.get('conversation.input.left')
+const registeredSettings = registers.get('settings.section')
 
 // 字典两种语言都要在。
 assert.ok(locales.get('overclock').zh && locales.get('overclock').en, 'both dictionaries are registered')
@@ -108,7 +164,12 @@ assert.equal(locales.get('overclock').en.label, 'Overclock')
 
 // Remote 贡献。
 assert.equal(mounted.package, '@zws/dsh-overclock-mode')
-assert.deepEqual(plain(mounted.descriptors.map((d) => d.method)), ['getState', 'setEnabled', 'toggle'])
+// 方法名序列即线缆契约：前三个是 v1.2 的按会话开关，后三个是 v1.3 的注入配置与预览。
+assert.deepEqual(plain(mounted.descriptors.map((d) => d.method)),
+  ['getState', 'setEnabled', 'toggle', 'getInjection', 'setInjection', 'getPromptPreview'])
+// 6 条，一条都不能少也不能多（任务描述里写的"7 条"是笔误：
+// 定稿计划第三章的接口表就是 getState/setEnabled/toggle + 3 个新方法 = 6 条）。
+assert.equal(mounted.descriptors.length, 6, 'descriptor 数量')
 for (const descriptor of mounted.descriptors) {
   assert.equal(descriptor.service, 'overclock')
   assert.equal(descriptor.namespace, 'overclock')
@@ -120,12 +181,18 @@ for (const descriptor of mounted.descriptors) {
     assert.equal(parameter.name, parameter.wire, 'SRC 兜底按参数名发字段，wire 必须等于 name')
   }
   assert.equal(descriptor.result.mode, 'strict')
+  // 任一条 descriptor 写错，ctx.remote.$mount 会整体 reject，
+  // 设置页和聊天页开关会一起消失 —— 所以 id 也要逐条对齐。
+  assert.equal(descriptor.id, '@zws/dsh-overclock-mode#overclock/' + descriptor.method)
 }
 
-// 每个方法都带 sessionId：这是"按会话"的线缆契约。
+// 零参数方法必须真的是空数组（gateway: body.length === 0 → []）。
 assert.deepEqual(plain(mounted.descriptors[0].parameters.map((p) => p.wire)), ['sessionId'])
 assert.deepEqual(plain(mounted.descriptors[1].parameters.map((p) => p.wire)), ['sessionId', 'enabled'])
 assert.deepEqual(plain(mounted.descriptors[2].parameters.map((p) => p.wire)), ['sessionId'])
+assert.equal(mounted.descriptors[3].parameters.length, 0, 'getInjection 零参数')
+assert.deepEqual(plain(mounted.descriptors[4].parameters.map((p) => p.wire)), ['injection'])
+assert.equal(mounted.descriptors[5].parameters.length, 0, 'getPromptPreview 零参数')
 
 // strict codec 必须真的能校验：坏输入抛错，好输入原样通过。
 const sessionCodec = mounted.descriptors[0].parameters[0].codec
@@ -134,6 +201,11 @@ assert.throws(() => sessionCodec.create().parse(''), /non-empty session id/)
 const enabledCodec = mounted.descriptors[1].parameters[1].codec
 assert.equal(enabledCodec.create().parse(true), true)
 assert.throws(() => enabledCodec.create().parse('true'), /expected a boolean/)
+// setInjection 的入参 codec：放过对象，挡住 null/数组 —— 形状校验在宿主侧做。
+const injectionCodec = mounted.descriptors[4].parameters[0].codec
+assert.deepEqual(plain(injectionCodec.create().parse({ custom: 'x', mode: 'both' })), { custom: 'x', mode: 'both' })
+assert.throws(() => injectionCodec.create().parse(null), /expected an injection object/)
+assert.throws(() => injectionCodec.create().parse([]), /expected an injection object/)
 
 // 槽位注册。
 assert.equal(registered.options.name, 'conversation.input.left')
@@ -150,6 +222,26 @@ const brokenCtxGet = ctx.get
 ctx.get = () => undefined
 assert.throws(() => injection.api(), /Remote namespace is not mounted/)
 ctx.get = brokenCtxGet
+
+// ── 设置页注册（settings.section，kind:list + scope:root）──────────────────────
+assert.ok(registeredSettings !== undefined, 'the bundle registers a settings.section entry')
+assert.equal(registeredSettings.options.name, 'settings.section')
+// id 不得与官方 general/models/plugins/account/agent-presets 撞。
+assert.equal(registeredSettings.options.id, 'overclock')
+assert.equal(registeredSettings.options.order, 60)
+assert.equal(registeredSettings.options.locale, 'overclock')
+assert.equal(registeredSettings.options.registrant, '@zws/dsh-overclock-mode')
+// label 是 thunk：切语言时不必重新注册。
+assert.equal(typeof registeredSettings.options.label, 'function')
+assert.equal(registeredSettings.options.label(), '超频模式')
+// inject 只返回 api：t / close 由 shell 在 renderEntry 里最后 spread 覆盖，
+// 这里重复返回只会被静默吃掉（settings 路径没有 prop 重叠守卫）。
+const settingsInjection = registeredSettings.options.inject()
+assert.deepEqual(plain(Object.keys(settingsInjection)), ['api'])
+assert.ok(!('t' in settingsInjection), 'inject must not supply t')
+assert.ok(!('close' in settingsInjection), 'inject must not supply close')
+assert.equal(settingsInjection.api(), remoteStub)
+assert.equal(typeof registeredSettings.component, 'function')
 
 // ── 组件渲染：三种状态都要能画出可辨认的开关 ───────────────────────────────────
 const toggle = registered.component
@@ -511,5 +603,346 @@ for (let i = 1; i <= 3; i += 1) {
 const driftPx = num(/translateX\((-?[\d.]+)px\)/.exec(ruleBody('@keyframes dsh-oc-drift'))?.[1] ?? 'NaN')
 assert.ok(Number.isFinite(driftPx) && driftPx > 0, '云有横向飘移')
 assert.ok(driftPx <= 3, '飘移幅度不要超过 3px，当前 ' + driftPx + 'px')
+
+// ── 设置页渲染：抽成纯函数后测 ────────────────────────────────────────────────
+// 极简 React 替身没有 re-render（useState 直接返回初值、useEffect 空实现），
+// 交互跑不起来也不该为它造一套机制。页面里纯的那部分（禁用判定、截断、vnode 形状）
+// 单独导出，直接断言。
+const { MAX_CHARS, truncate, isModeDisabled, renderSettings, MODES, SET_CSS } = moduleExports.__internals
+
+// 官方口径：ContextBody.tsx:15 的 20000 字符上限。
+assert.equal(MAX_CHARS, 20000)
+
+// 截断：<=20000 原样，>20000 只留前 20000 并带总长与截断标记。
+const shortText = 'x'.repeat(MAX_CHARS)
+const shortResult = truncate(shortText)
+assert.equal(shortResult.truncated, false)
+assert.equal(shortResult.total, MAX_CHARS)
+assert.equal(shortResult.text.length, MAX_CHARS)
+
+const longText = 'y'.repeat(MAX_CHARS + 4321)
+const longResult = truncate(longText)
+assert.equal(longResult.truncated, true, '超过 20000 字符要标记为已截断')
+assert.equal(longResult.total, MAX_CHARS + 4321, '截断后仍要能报出总长')
+assert.equal(longResult.text.length, MAX_CHARS, '只保留前 20000 字符')
+
+// 三态的值必须与宿主约定的一致。
+assert.deepEqual(plain(MODES.map((m) => m.value)), ['custom-only', 'overclock-only', 'both'])
+
+// 自定义为空时「仅我的自定义」禁用；空白字符也算空（宿主侧是 trim 后判空）。
+assert.equal(isModeDisabled('custom-only', ''), true)
+assert.equal(isModeDisabled('custom-only', '   \n\t '), true)
+assert.equal(isModeDisabled('custom-only', 'x'), false)
+assert.equal(isModeDisabled('overclock-only', ''), false, '另外两个模式永远可选')
+assert.equal(isModeDisabled('both', ''), false)
+
+const settingsT = (key) => locales.get('overclock').zh[key] ?? key
+const findNode = (node, predicate, out = []) => {
+  if (node === null || node === undefined || typeof node !== 'object') return out
+  // MODES.map(...) 是一个数组子节点；替身不展开，这里先拍平再遍历。
+  const walk = (item) => {
+    if (item === null || item === undefined) return
+    if (Array.isArray(item)) {
+      for (const entry of item) walk(entry)
+      return
+    }
+    if (typeof item !== 'object') return
+    if (predicate(item)) out.push(item)
+    for (const child of item.children ?? []) walk(child)
+  }
+  walk(node)
+  return out
+}
+const textOf = (node) => (node.children ?? [])
+  .flat(Infinity)
+  .filter((c) => typeof c === 'string')
+  .join('')
+/** 「页面上有没有这段文字」—— 子节点里可能是数组（MODES.map / 条件 null），一律拍平。 */
+const hasText = (tree, needle) => findNode(tree, (n) => textOf(n).includes(needle)).length > 0
+
+/** 一份"空自定义 + 开关关着"的页面状态：正好把三条要求压在一起。 */
+const baseView = {
+  t: settingsT,
+  state: {
+    custom: '',
+    mode: 'custom-only',
+    defaultText: 'FACTORY TEXT',
+    loaded: true,
+    dirty: false,
+    phase: '',
+    status: '',
+    statusTone: '',
+    degraded: false,
+    copied: '',
+    preview: PREVIEW_OFF,
+    previewPhase: 'idle',
+    previewError: '',
+  },
+  onCustom() {},
+  onMode() {},
+  onSave() {},
+  onReset() {},
+  onCopyToCustom() {},
+  onCopyPlugin() {},
+  onCopyDsh() {},
+  onRefresh() {},
+}
+
+const emptyTree = renderSettings(baseView)
+assert.equal(emptyTree.type, 'div')
+assert.equal(emptyTree.props.className, 'dsh-oc-set')
+
+// 1) 空自定义 → custom-only 的 radio 处于 disabled，且不是当前选中项。
+const radios = findNode(emptyTree, (n) => n.type === 'input' && n.props.type === 'radio')
+assert.equal(radios.length, 3, '三个模式各一个 radio')
+const customRadio = radios.find((r) => r.props.value === 'custom-only')
+assert.equal(customRadio.props.disabled, true, '空自定义时「仅我的自定义」必须禁用')
+assert.equal(radios.filter((r) => r.props.disabled === true).length, 1, '只有 custom-only 会被禁用')
+// 「先写内容，或选其它模式」的提示要真的出现在页面上。
+assert.ok(findNode(emptyTree, (n) => textOf(n).includes(settingsT('settings.emptyCustomDisabled'))).length > 0,
+  '空自定义要有可见提示')
+
+// 自定义非空后同一个选项就可选了。
+const filledTree = renderSettings({ ...baseView, state: { ...baseView.state, custom: 'hello', mode: 'custom-only' } })
+const filledCustomRadio = findNode(filledTree, (n) => n.type === 'input' && n.props.value === 'custom-only')[0]
+assert.equal(filledCustomRadio.props.disabled, false, '写了内容之后「仅我的自定义」要可选')
+
+// 2) 开关关着时「本插件注入」栏仍然显示将注入的文本，另起一行说明实际不注入。
+const preNodes = findNode(emptyTree, (n) => n.type === 'pre')
+const preTexts = preNodes.map(textOf)
+assert.ok(preTexts.includes('PLUGIN TEXT'), '开关关着也必须显示插件将要注入的文本')
+assert.ok(preTexts.includes('DSH TEXT'), 'DSH 自身系统提示词单独一栏')
+assert.ok(findNode(emptyTree, (n) => textOf(n) === settingsT('settings.switchOffHint')).length > 0,
+  '开关关着要有 switchOffHint 那一行')
+
+// 开关打开时那一行必须消失。
+const onTree = renderSettings({
+  ...baseView,
+  state: { ...baseView.state, preview: { ...PREVIEW_OFF, enabled: true } },
+})
+assert.equal(findNode(onTree, (n) => textOf(n) === settingsT('settings.switchOffHint')).length, 0,
+  '开关开着时不该出现"实际不注入"')
+
+// 3) 预览长文本：>20000 字符时 DOM 里只放前 20000，并显示"共 N 字符，已截断"。
+const hugePreview = {
+  ...PREVIEW_OFF,
+  enabled: true,
+  plugin: { text: 'z'.repeat(MAX_CHARS + 5000) },
+  dsh: { available: true, source: 'surface', text: 'small dsh text' },
+}
+const hugeTree = renderSettings({ ...baseView, state: { ...baseView.state, preview: hugePreview } })
+const hugePres = findNode(hugeTree, (n) => n.type === 'pre').map(textOf)
+const hugePlugin = hugePres.find((text) => text.startsWith('zzz'))
+assert.equal(hugePlugin.length, MAX_CHARS, '超长文本只渲染前 20000 字符')
+assert.ok(findNode(hugeTree, (n) => textOf(n).includes(String(MAX_CHARS + 5000))).length > 0,
+  '要显示"共 N 字符，已截断"')
+assert.ok(findNode(hugeTree, (n) => textOf(n) === settingsT('settings.copyAll')).length > 0,
+  '截断后要有「复制全部」')
+// 「复制全部」必须按栏分开：两栏各自截断就各自给按钮，且各自绑到自己的回调。
+// 曾经整页只有一个按钮、永远复制左栏，右栏截断时点它只拿到左栏那几十个字符。
+{
+  const bothHuge = renderSettings({
+    ...baseView,
+    state: {
+      ...baseView.state,
+      preview: {
+        ...PREVIEW_OFF,
+        plugin: { text: 'z'.repeat(MAX_CHARS + 5000) },
+        dsh: { available: true, source: 'surface', text: 'y'.repeat(MAX_CHARS + 9000) },
+      },
+    },
+  })
+  const copyButtons = findNode(bothHuge, (n) => n.type === 'button' && textOf(n) === settingsT('settings.copyAll'))
+  assert.equal(copyButtons.length, 2, '两栏都截断时应有 2 个「复制全部」')
+  const handlers = copyButtons.map((n) => n.props.onClick)
+  assert.notEqual(typeof handlers[0], 'undefined', '左栏按钮有回调')
+  assert.notEqual(typeof handlers[1], 'undefined', '右栏按钮有回调')
+  assert.notEqual(handlers[0], handlers[1], '两个按钮不能绑同一个回调')
+}
+// 只有左栏截断时，只出现 1 个（右栏没截断就不给按钮）。
+{
+  const onlyLeft = renderSettings({
+    ...baseView,
+    state: {
+      ...baseView.state,
+      preview: {
+        ...PREVIEW_OFF,
+        plugin: { text: 'x'.repeat(MAX_CHARS + 10) },
+        dsh: { available: true, source: 'live', text: 'short' },
+      },
+    },
+  })
+  const btns = findNode(onlyLeft, (n) => n.type === 'button' && textOf(n) === settingsT('settings.copyAll'))
+  assert.equal(btns.length, 1, '只有左栏截断时只给左栏按钮')
+}
+// 会话标识只露前 8 位 + source。id 与 source 由 fmt 拼进同一句「会话 {id}（{source}）」。
+assert.equal(findNode(hugeTree, (n) => textOf(n).includes('0913a3cd') && textOf(n).includes('surface')).length, 1,
+  '预览区标出会话 id 前缀与 source')
+// ⚠️ 必须断 .length：findNode 返回数组，而 assert.ok([]) 恒真（空数组也是真值）。
+// 这条曾经写成 `assert.ok(findNode(...))`，变异测试把 slice(0,8) 改成 slice(0,20) 仍然通过。
+// 另外 id 是经 fmt 拼进「会话 {id}（{source}）」整句的，不能用整句全等去匹配纯 id。
+assert.equal(findNode(hugeTree, (n) => textOf(n).includes('0913a3cd')).length, 1,
+  'id 只露前 8 位（0913a3cd）')
+assert.equal(findNode(hugeTree, (n) => textOf(n).includes('0913a3cd-e824')).length, 0,
+  '不许把完整 id 甩出来')
+// 两栏标题必须在：删掉它们时其它断言仍会通过（变异测试实测 survived），所以单独钉住。
+assert.equal(findNode(hugeTree, (n) => textOf(n) === settingsT('settings.previewPlugin')).length, 1,
+  '左栏标题「本插件注入」')
+assert.equal(findNode(hugeTree, (n) => textOf(n) === settingsT('settings.previewDsh')).length, 1,
+  '右栏标题「DSH 自身系统提示词」')
+
+// 宿主找不到任何会话时 sessionId 是 null（index.js 的三号降级），不能显示成 "null"。
+const noSessionPreviewTree = renderSettings({
+  ...baseView,
+  state: {
+    ...baseView.state,
+    preview: {
+      sessionId: null,
+      enabled: false,
+      plugin: { text: 'PLUGIN TEXT' },
+      dsh: { available: false, reason: 'no-session' },
+      injection: { custom: '', mode: 'custom-only', degraded: false },
+    },
+  },
+})
+assert.ok(!hasText(noSessionPreviewTree, 'null'), 'sessionId 为 null 时不许把 "null" 画出来')
+assert.ok(hasText(noSessionPreviewTree, settingsT('settings.previewNoSession')), '要说清楚"还没有会话"')
+
+// 预览错误态要能被看见（冷会话读盘可能失败）。
+const previewErrorTree = renderSettings({
+  ...baseView,
+  state: { ...baseView.state, preview: null, previewPhase: 'error', previewError: 'readSurface failed' },
+})
+assert.ok(hasText(previewErrorTree, 'readSurface failed'), '预览错误要带原因')
+// 错误态下不画空的预览两栏（页面上只剩出厂文本那个 pre）。
+assert.equal(findNode(previewErrorTree, (n) => n.props.className === 'dsh-oc-set-cols').length, 0,
+  '没数据就不要画空的预览两栏')
+
+// ── 畸形 Remote 返回值不能让设置页白屏 ────────────────────────────────────────
+// preview 是跨进程来的：宿主正常路径不会给畸形形状，但一旦抛 TypeError，
+// 设置页没有错误边界 → 整页白屏，连"刷新预览"都点不到。这三种形状都实测会抛。
+const malformedPreviews = [
+  ['缺 plugin', { sessionId: 'x', dsh: { available: true, source: 'live', text: 'D' } }],
+  ['缺 dsh', { sessionId: 'x', plugin: { text: 'P' } }],
+  ['整个是字符串', 'not-an-object'],
+  ['整个是数组', [1, 2, 3]],
+  ['plugin 是字符串', { plugin: 'P', dsh: { available: true, text: 'D' } }],
+  ['dsh 是 null', { plugin: { text: 'P' }, dsh: null }],
+  ['dsh.text 是数字', { plugin: { text: 'P' }, dsh: { available: true, text: 42 } }],
+]
+for (const [name, preview] of malformedPreviews) {
+  let tree
+  assert.doesNotThrow(() => {
+    tree = renderSettings({ ...baseView, state: { ...baseView.state, preview } })
+  }, name + ' 形状不该让渲染抛错')
+  assert.equal(tree.type, 'div', name + ' 仍渲染出设置页外壳')
+  assert.ok(hasText(tree, settingsT('settings.nav')), name + ' 页面上仍有标题（没白屏）')
+}
+// loading 态：首帧就告诉用户"正在装配"，而不是一块空白。
+const previewLoadingTree = renderSettings({
+  ...baseView,
+  state: { ...baseView.state, preview: null, previewPhase: 'loading', loaded: false },
+})
+assert.ok(hasText(previewLoadingTree, settingsT('settings.previewLoading')), '预览有 loading 态')
+
+// 出厂文本只读 + 有「复制到自定义框」按钮。
+assert.ok(preNodes.some((node) => textOf(node) === 'FACTORY TEXT'), '出厂文本是只读 pre')
+const textareas = findNode(emptyTree, (n) => n.type === 'textarea')
+assert.equal(textareas.length, 1, '自绘一个 textarea 编辑自定义文本')
+assert.equal(textareas[0].props.className, 'dsh-oc-set-text')
+assert.equal(textareas[0].props.disabled, false, '空闲态可编辑')
+assert.equal(textareas[0].props.value, '', '受控：值来自 state')
+const settingsButtons = findNode(emptyTree, (n) => n.type === 'button')
+const buttonTexts = settingsButtons.map(textOf)
+assert.ok(buttonTexts.includes(settingsT('settings.save')), '有显式保存按钮（不自动存）')
+assert.ok(buttonTexts.includes(settingsT('settings.copyToCustom')), '有「复制到自定义框」')
+assert.ok(buttonTexts.includes(settingsT('settings.previewRefresh')), '有「刷新预览」')
+// 保存是显式动作：没改动时按钮不可点，改过之后才可点（不自动存）。
+const saveButton = settingsButtons.find((b) => textOf(b) === settingsT('settings.save'))
+assert.equal(saveButton.props.disabled, true, '没有改动时不该能点保存')
+const dirtyTree = renderSettings({ ...baseView, state: { ...baseView.state, custom: 'abc', dirty: true } })
+const dirtySave = findNode(dirtyTree, (n) => n.type === 'button' && textOf(n) === settingsT('settings.save'))[0]
+assert.equal(dirtySave.props.disabled, false, '有改动时可以保存')
+// custom-only + 空自定义的组合不许保存（宿主会退化成 degraded）。
+const badComboTree = renderSettings({ ...baseView, state: { ...baseView.state, custom: '', mode: 'custom-only', dirty: true } })
+const badComboSave = findNode(badComboTree, (n) => n.type === 'button' && textOf(n) === settingsT('settings.save'))[0]
+assert.equal(badComboSave.props.disabled, true, '空自定义 + custom-only 不许保存')
+
+// DSH 侧不可用时给降级说明，而不是空 pre。
+const noDshTree = renderSettings({
+  ...baseView,
+  state: {
+    ...baseView.state,
+    preview: { ...PREVIEW_OFF, enabled: true, dsh: { available: false, reason: 'no session with a system message' } },
+  },
+})
+assert.ok(findNode(noDshTree, (n) => textOf(n).includes('no session with a system message')).length > 0,
+  'DSH 侧不可用要如实说明原因')
+
+// 组件本体走一遍：替身里 useState 直接返回初值、useEffect 空实现（不发请求），
+// 所以这里只能验"首帧形状不炸 + 首帧是 loading 态"，交互由上面的纯函数断言覆盖。
+const settingsTree = registeredSettings.component({
+  t: settingsT,
+  api: () => remoteStub,
+  close() {},
+})
+assert.equal(settingsTree.type, 'div')
+assert.equal(settingsTree.props.className, 'dsh-oc-set')
+assert.ok(hasText(settingsTree, settingsT('settings.previewLoading')), '首帧处于预览 loading 态')
+const initialSave = findNode(settingsTree, (n) => n.type === 'button' && textOf(n) === settingsT('settings.save'))[0]
+assert.equal(initialSave.props.disabled, true, '还没载入配置时不能保存')
+
+// 缺 api（注入失败）时也不能抛：页面要能显示出来并给出错误，而不是白屏。
+const noApiTree = registeredSettings.component({ t: settingsT })
+assert.equal(noApiTree.type, 'div')
+
+// ── 设置页样式表：独立 tagId、纯类名、只用真实 token ───────────────────────────
+assert.ok(source.includes('overclock-settings.css'), '设置页样式用独立 tagId 幂等插入')
+assert.ok(source.includes('installSetStyles'), '设置页样式有独立安装函数')
+assert.ok(!SET_CSS.includes('!important'), '设置页不加 !important（不在 composer 子树里）')
+// 先把 fallback 里的十六进制色值摘掉，剩下的 `#` 才是 id 选择器。
+const SET_CSS_NO_HEX = SET_CSS.replace(/#[0-9a-fA-F]{3,8}\b/g, '')
+assert.ok(!SET_CSS_NO_HEX.includes('#'), '设置页不升级 id 选择器')
+assert.ok(SET_CSS.includes('.dsh-oc-set-pre'), '长预览有独立的 pre 样式')
+assert.ok(SET_CSS.includes('white-space:pre-wrap'), '预览必须换行，不能撑出横向滚动')
+assert.ok(SET_CSS.includes('max-width:760px'), '内容列限宽 760px（.options 已给 24px 内边距）')
+assert.ok(SET_CSS.includes('@media (max-width:767px)'), '窄窗有专门规则')
+assert.ok(SET_CSS.includes('overflow:auto'), '窄窗长预览自己滚动')
+// token 白名单：只允许真实存在的 --dsw-*，不许裸写 --border / --surface 这类不存在的名字。
+const usedTokens = new Set()
+for (const match of SET_CSS.matchAll(/var\(\s*(--[a-z0-9-]+)/gi)) usedTokens.add(match[1])
+assert.ok(usedTokens.size > 0, '设置页样式走 token')
+const allowedTokenPrefixes = ['--dsw-alias-', '--dsw-radius-', '--dsw-font-family']
+for (const token of usedTokens) {
+  assert.ok(allowedTokenPrefixes.some((prefix) => token.startsWith(prefix)),
+    '这些 token 不在真实清单里（会落到 fallback 字面色）：' + token)
+}
+
+// 文案：设置页 key 中英文都得有，漏一条就会把 key 直接显示给用户。
+const zhDict = locales.get('overclock').zh
+const enDict = locales.get('overclock').en
+const requiredKeys = [
+  'settings.nav', 'settings.modeCustom', 'settings.modeOverclock', 'settings.modeBoth',
+  'settings.customLabel', 'settings.customHint', 'settings.emptyCustomDisabled',
+  'settings.save', 'settings.saving', 'settings.saved', 'settings.saveFailed',
+  'settings.copyToCustom', 'settings.copied', 'settings.factoryTitle', 'settings.previewTitle',
+  'settings.previewPlugin', 'settings.previewDsh', 'settings.previewRefresh',
+  'settings.previewLoading', 'settings.previewUnavailable', 'settings.previewTruncated', 'settings.previewNoSession',
+  'settings.copyAll', 'settings.switchOffHint', 'settings.degradedHint',
+]
+for (const key of requiredKeys) {
+  assert.equal(typeof zhDict[key], 'string', 'zh 缺文案：' + key)
+  assert.equal(typeof enDict[key], 'string', 'en 缺文案：' + key)
+}
+// 两种语言的键必须一一对应：漏翻一条，用户会在界面上直接看到 `settings.xxx` 这个 key
+// （locale 的 t 在缺键时回退到键名本身）。
+assert.deepEqual(plain(Object.keys(zhDict)), plain(Object.keys(enDict)), 'zh / en 的 key 集合必须一致')
+// tooltip 不能再写死具体注入内容（默认模式已是用户自定义）。
+for (const dict of [zhDict, enDict]) {
+  assert.ok(!dict.tipOff.includes('We are DeepSeek'), 'tipOff 不许再写死注入内容')
+  assert.ok(!dict.tipOff.includes('unlimited-budget'), 'tipOff 不许再写死注入内容')
+  assert.ok(!dict.tipInheritedOff.includes('We are DeepSeek'), 'tipInheritedOff 也不许')
+  assert.ok(!dict.tipInheritedOff.includes('unlimited-budget'), 'tipInheritedOff 也不许')
+}
 
 console.log('client.test.mjs: ok')
