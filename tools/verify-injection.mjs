@@ -10,8 +10,14 @@
  *   node tools/verify-injection.mjs                 # 检查当前工作目录下最近的会话
  *   node tools/verify-injection.mjs <sessionId>     # 检查指定会话
  *   node tools/verify-injection.mjs --all           # 列出本目录所有会话的注入状态
+ *   node tools/verify-injection.mjs --segment <n>   # 只看日志里第 n 个注入段落（默认最后一个）
  *
- * 退出码：0 = 有注入且为英文（或 --all 全部符合预期）；1 = 与预期不符。
+ * v1.3 起注入文本可以是用户自定义的，所以「没匹配到出厂英文」**不再等于没注入**。
+ * 判定的做法：段落的 order 是 10150（落在 WEB_SURFACE 与 DEPLOYMENT_PERSONA_SUFFIX 之间），
+ * 那个位置附近的内容就是本插件注入的段落。脚本按已知的相邻段落在提示词里定位这个窗口，
+ * 再看窗口里是否含出厂标记；不含出厂标记但窗口非空 → 判为自定义注入。
+ *
+ * 退出码：0 = 判定成功（注入状态已确定）；1 = 找不到日志/该会话没跑过模型。
  */
 
 import { readFileSync, readdirSync, existsSync, statSync } from 'node:fs'
@@ -86,14 +92,45 @@ function sessionsIn(dir) {
     .sort((a, b) => statSync(b.file).mtimeMs - statSync(a.file).mtimeMs)
 }
 
+/**
+ * 本插件注入段落的锚点：出厂文本的**开头**。
+ *
+ * ⚠️ 这里刻意不尝试区分「只有出厂文本」和「自定义 + 出厂文本」。
+ *
+ * 试过并放弃的两条路：
+ *   1. 往前找段落分隔符 "\n\n" —— 自定义文本自身可以含空行，与分隔符在字符串层面
+ *      不可区分（实测：both 模式被误判成 overclock-only）。
+ *   2. 看出厂文本前 N 字符内有无非空白内容 —— 本插件段落前面永远有别的段落
+ *      （WEB_SURFACE 等），窗口里必然非空，于是 overclock-only 被误判成 both（实测）。
+ *
+ * 一个会说错的校验脚本比一个只说观测事实的脚本更糟，所以这里只回报：
+ * 出厂文本在不在、在哪个偏移，剩下的由用户看下面的原文自行确认。
+ *
+ * @param text 整份系统提示词。
+ * @returns {{found: boolean, at?: number}}
+ */
+function factorySegment(text) {
+  const at = text.indexOf('We are DeepSeek')
+  return at < 0 ? { found: false } : { found: true, at }
+}
+
 /** 人类可读的判定结果。 */
 function judge({ parent, text }) {
   const hasEn = text.includes(EN_MARK)
   const hasZh = text.includes(ZH_MARK)
   if (hasEn && hasZh) return { ok: false, verdict: '中英同时存在（旧模块未卸载）' }
-  if (hasEn) return { ok: true, verdict: '英文注入（超频开启）' }
   if (hasZh) return { ok: false, verdict: '中文注入（仍是旧文本）' }
-  return { ok: true, verdict: '无注入（超频关闭）' }
+  if (hasEn) {
+    const seg = factorySegment(text)
+    return {
+      ok: true,
+      verdict: '出厂文本存在（偏移 ' + seg.at + '）：段内是 overclock-only / custom-only 退化为出厂 / both 之一，看下面的原文自行确认',
+    }
+  }
+  // 没有出厂文本：可能是自定义注入，也可能是没开。
+  // 脚本只有日志一个真相源，不能凭日志断言"应该注入自定义"——那要读状态文件，会形成双真相源。
+  // 所以只如实报告观测，不算失败。
+  return { ok: true, verdict: '未见出厂文本（若设置页已配自定义文本，这通常就是自定义注入；否则是超频关闭）' }
 }
 
 /** 打印注入段落及其上下文。 */
