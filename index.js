@@ -681,9 +681,9 @@ class OverclockService {
   /**
    * 当前会话用的是哪个预设 —— 目录用它给下拉框打「· 当前会话」，预览用它取 `modelSelection`。
    *
-   * **必须读 projection，不能读 header**：侦察实测本机 831 个会话里有 210 个
-   * header 与 projection 分叉（会话中途被切过预设），读 header 会答错
-   * （`_tmp/oc-presets.md` §2.3）。`agentPreset` 的 wire view 是恒等
+   * **必须读 projection，不能读 header**：本机实测 831 个会话里有 210 个
+   * header 与 projection 分叉（会话中途被切过预设），读 header 会答错。
+   * `agentPreset` 的 wire view 是恒等
    * （`dsh-agent-preset-registry/src/session.ts:43`）。
    *
    * @returns `{sessionId, sessionPresetId, modelSelection}`；任何一步失败都给 null，不抛。

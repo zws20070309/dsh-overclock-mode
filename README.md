@@ -295,7 +295,7 @@ node tools/verify-injection.mjs --all          # 所有会话
 
 它从**会话日志**里解出真正发给模型的 `system/message`，判定当前是英文注入、中文注入还是无注入。
 
-> 装机副本 `C:\Users\ZWS\.dsh\plugins\dsh-overclock-mode` **没有 `test` 目录**，
+> 通过 profile 的 `link:` 挂载时，装机目录是插件的一份独立副本、且**不带 `test` 目录**，
 > 上面两条测试只能在仓库目录跑。
 
 **看开关长什么样**（不装插件也能看）：
