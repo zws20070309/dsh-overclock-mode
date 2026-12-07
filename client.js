@@ -871,7 +871,7 @@ color:var(--dsw-alias-label-secondary,#6b7280)}
      * 而保存管的是"当前草稿写进去会不会变成降级组合"。两者在「恢复默认」这个动作上分叉：
      * 恢复默认 = 清空自定义，若同时也把 mode 设成 `custom-only`，
      * 单选逻辑会认为该模式不可选、保存也跟着永久禁用 —— 用户点了「恢复默认」就再也存不下去。
-     * （实测过的 bug：`_tmp/v13-probe-reset.mjs` → after reset: save disabled = true）
+     * （实测过的 bug：点「恢复默认」后保存键变成 disabled，重置反而存不下去）
      *
      * 所以：恢复默认落到的模式是 `overclock-only`（明确表示"只注出厂文本"），
      * 那个组合本身合法，保存可用；而用户手动落到 `custom-only` + 空文本时仍然拦住。
